@@ -1,12 +1,15 @@
-//! Exercise the public client against a Rex control peer on a Unix socket.
+//! Exercise the public client against a local Rex control peer.
 
 use std::{
-    os::unix::net::{UnixListener, UnixStream},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
-    time::Duration,
 };
+
+#[cfg(windows)]
+use miow::pipe::{NamedPipe as PeerStream, NamedPipeBuilder};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream as PeerStream};
 
 use rextap::{Error, EventView, SessionEvent, Tap};
 use serde_json::{Value, json};
@@ -18,9 +21,29 @@ use tungstenite::{
 
 const MESSAGE_LIMIT: usize = 1 << 20;
 
-struct Peer(WebSocket<UnixStream>);
+struct Peer(WebSocket<PeerStream>);
 
 impl Peer {
+    fn accept(stream: PeerStream) -> Self {
+        let ws = tungstenite::accept_hdr(stream, |req: &Request, mut res: Response| {
+            assert_eq!(req.uri().path(), "/api/control");
+            assert_eq!(req.headers()[SEC_WEBSOCKET_PROTOCOL], "rex.control.v1");
+            res.headers_mut()
+                .insert(SEC_WEBSOCKET_PROTOCOL, "rex.control.v1".parse().unwrap());
+            Ok(res)
+        })
+        .unwrap();
+        let mut peer = Peer(ws);
+        let hello = peer.read();
+        assert_eq!(hello["type"], "hello");
+        peer.send(&json!({
+            "type":"welcome", "protocol":"rex.control.v1", "api_revision":hello["api_revision"],
+            "client":{"id":"client:tap", "reconnect_token":"test-token", "resumed":false},
+            "limits":{"max_message_bytes":MESSAGE_LIMIT}, "features":[]
+        }));
+        peer
+    }
+
     fn read(&mut self) -> Value {
         let frame = self.0.read().unwrap();
         serde_json::from_str(frame.to_text().unwrap()).unwrap()
@@ -47,35 +70,42 @@ impl Peer {
     }
 }
 
-fn with_peer(server: impl FnOnce(&mut Peer) + Send + 'static, client: impl FnOnce(&Path)) {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+#[cfg(unix)]
+fn listen(id: usize) -> (PathBuf, impl FnOnce() -> PeerStream) {
+    use std::time::Duration;
+
     let path = std::env::temp_dir().join(format!("rextap-{}-{id}.sock", std::process::id()));
     let listener = UnixListener::bind(&path).unwrap();
     let socket_path = path.clone();
-    let worker = thread::spawn(move || {
+    (path, move || {
         let (stream, _) = listener.accept().unwrap();
         std::fs::remove_file(socket_path).unwrap();
         let timeout = Some(Duration::from_secs(5));
         stream.set_read_timeout(timeout).unwrap();
         stream.set_write_timeout(timeout).unwrap();
-        let ws = tungstenite::accept_hdr(stream, |req: &Request, mut res: Response| {
-            assert_eq!(req.uri().path(), "/api/control");
-            assert_eq!(req.headers()[SEC_WEBSOCKET_PROTOCOL], "rex.control.v1");
-            res.headers_mut()
-                .insert(SEC_WEBSOCKET_PROTOCOL, "rex.control.v1".parse().unwrap());
-            Ok(res)
-        })
+        stream
+    })
+}
+
+#[cfg(windows)]
+fn listen(id: usize) -> (PathBuf, impl FnOnce() -> PeerStream) {
+    let path = PathBuf::from(format!(r"\\.\pipe\rextap-{}-{id}", std::process::id()));
+    let pipe = NamedPipeBuilder::new(&path)
+        .accept_remote(false)
+        .create()
         .unwrap();
-        let mut peer = Peer(ws);
-        let hello = peer.read();
-        assert_eq!(hello["type"], "hello");
-        peer.send(&json!({
-            "type":"welcome", "protocol":"rex.control.v1", "api_revision":hello["api_revision"],
-            "client":{"id":"client:tap", "reconnect_token":"test-token", "resumed":false},
-            "limits":{"max_message_bytes":MESSAGE_LIMIT}, "features":[]
-        }));
-        server(&mut peer);
+    (path, move || {
+        pipe.connect().unwrap();
+        pipe
+    })
+}
+
+fn with_peer(server: impl FnOnce(&mut Peer) + Send + 'static, client: impl FnOnce(&Path)) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let (path, accept) = listen(NEXT.fetch_add(1, Ordering::Relaxed));
+    let worker = thread::spawn(move || {
+        let stream = accept();
+        server(&mut Peer::accept(stream));
     });
     client(&path);
     worker.join().unwrap();
@@ -236,13 +266,18 @@ fn attach_fails_when_events_exceed_the_backlog_budget() {
                 peer.event(seq, "block_event", &payload);
             }
             // The connection must end before a response to session.attach arrives.
-            assert!(matches!(
-                peer.0.read(),
-                Ok(Message::Close(_))
-                    | Err(tungstenite::Error::Protocol(
-                        tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
-                    ))
-            ));
+            let ended = peer.0.read();
+            assert!(
+                matches!(
+                    &ended,
+                    Ok(Message::Close(_))
+                        | Err(tungstenite::Error::Protocol(
+                            tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+                        ))
+                ) || matches!(&ended, Err(tungstenite::Error::Io(e))
+                        if e.kind() == std::io::ErrorKind::BrokenPipe),
+                "expected the peer to disconnect, got {ended:?}"
+            );
         },
         |path| {
             assert!(matches!(
@@ -350,4 +385,48 @@ fn a_result_that_cannot_encode_can_be_answered_on_the_same_connection() {
             tap.set_actions(&[]).unwrap();
         },
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_busy_named_pipe_accepts_a_waiting_uri_subscriber() {
+    use std::{fs::OpenOptions, sync::mpsc, time::Duration};
+
+    let name = format!("rextap-busy-{}", std::process::id());
+    let path = format!(r"\\.\pipe\{name}");
+    let pipe = NamedPipeBuilder::new(&path)
+        .accept_remote(false)
+        .max_instances(1)
+        .create()
+        .unwrap();
+    let occupant = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    pipe.connect().unwrap();
+
+    let (start_tx, start_rx) = mpsc::channel();
+    let subscriber = thread::spawn(move || {
+        start_tx.send(()).unwrap();
+        Tap::subscribe(
+            format!("npipe:////./pipe/{name}"),
+            rextap::Subscription::All,
+        )
+    });
+    start_rx.recv().unwrap();
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        !subscriber.is_finished(),
+        "tap gave up while the only pipe instance was busy"
+    );
+
+    drop(occupant);
+    pipe.disconnect().unwrap();
+    pipe.connect().unwrap();
+    let mut peer = Peer::accept(pipe);
+    let attach = peer.request("session.attach_all");
+    peer.ack(&attach, 0);
+    let tap = subscriber.join().unwrap().unwrap();
+    assert_eq!(tap.client_id(), "client:tap");
 }
