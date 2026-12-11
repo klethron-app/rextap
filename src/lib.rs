@@ -12,6 +12,7 @@ mod wire_enum;
 
 pub mod block;
 pub mod client;
+mod discovery;
 mod event;
 mod fields;
 pub mod session;
@@ -20,6 +21,7 @@ mod wire;
 
 pub use block::{BlockEvent, BlockEventView, TerminalEvent};
 pub use client::{Client, ConnectionState, Principal};
+pub use discovery::{DiscoveryError, discover_endpoint};
 pub use event::{
     ActionFailure, ActionOrigin, ActionOutcome, ActionRequest, Event, EventView, RawEvent,
     TerminalReport,
@@ -43,6 +45,9 @@ use wire::{Connection, Incoming};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// Looking up the local endpoint with [`discover_endpoint`] failed.
+    #[error(transparent)]
+    Discovery(#[from] DiscoveryError),
     /// Opening the local socket or named pipe failed.
     #[error("opening Rex endpoint: {0}")]
     Io(#[from] std::io::Error),
@@ -132,6 +137,15 @@ impl Tap {
         subscription: Subscription<'_>,
     ) -> Result<Self, Error> {
         Self::subscribe_stream(transport::connect(endpoint.as_ref())?, subscription)
+    }
+
+    /// Discover a running local Rex server and subscribe to its events.
+    /// See [`discover_endpoint`] for how Rex’s endpoint is selected.
+    ///
+    /// # Errors
+    /// Returns an error if endpoint discovery, connection, or subscription fails.
+    pub fn subscribe_local(subscription: Subscription<'_>) -> Result<Self, Error> {
+        Self::subscribe(discover_endpoint()?, subscription)
     }
 
     /// Join one session on an already-connected [`LocalStream`].
