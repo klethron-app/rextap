@@ -197,22 +197,14 @@ impl Tap {
     /// # Errors
     /// Reports an unexpected disconnect, malformed message, or transport failure.
     pub fn next_event(&mut self) -> Result<Option<Event>, Error> {
-        let text = if let Some(text) = self.events.pop_front() {
+        if let Some(text) = self.events.pop_front() {
             self.queued_bytes -= text.len();
-            text
+            wire::decode_event(&text)
+                .map(Some)
+                .inspect_err(|_| self.connection = None)
         } else {
-            match self.receive()? {
-                Some(Incoming::Event(text)) => text,
-                None => return Ok(None),
-                Some(Incoming::Response { .. }) => {
-                    self.connection = None;
-                    return Err(Error::Protocol("unsolicited Rex response"));
-                }
-            }
-        };
-        wire::decode_event(&text)
-            .map(Some)
-            .inspect_err(|_| self.connection = None)
+            self.receive(wire::read_event)
+        }
     }
 
     /// Send a normal WebSocket close frame and release the socket.
@@ -265,11 +257,14 @@ impl Tap {
         )
     }
 
-    fn receive(&mut self) -> Result<Option<Incoming>, Error> {
+    fn receive<T>(
+        &mut self,
+        decode: impl Fn(Utf8Bytes) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
         let Some(connection) = &mut self.connection else {
             return Ok(None);
         };
-        let result = connection.receive();
+        let result = connection.receive(decode);
         if !matches!(result, Ok(Some(_))) {
             self.connection = None;
         }
@@ -300,7 +295,7 @@ impl Tap {
             return Err(error);
         }
         loop {
-            match self.receive()?.ok_or(Error::Closed)? {
+            match self.receive(wire::read_incoming)?.ok_or(Error::Closed)? {
                 Incoming::Event(text) => {
                     if self.queued_bytes + text.len() > 8 * 1024 * 1024 {
                         self.connection = None;

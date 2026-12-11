@@ -74,8 +74,16 @@ enum Kind {
 
 #[derive(Deserialize)]
 struct WireEvent {
+    #[serde(rename = "type")]
+    _tag: EventTag,
     seq: NonZeroU64,
     payload: EventBody,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EventTag {
+    Event,
 }
 
 #[derive(Deserialize)]
@@ -87,12 +95,40 @@ struct EventBody {
 }
 
 pub(crate) fn decode_event(text: &str) -> Result<Event, Error> {
-    let WireEvent { seq, payload } = serde_json::from_str(text)?;
+    let WireEvent { seq, payload, .. } = serde_json::from_str(text)?;
     Ok(Event {
         seq: seq.get(),
         kind: payload.kind,
         payload: payload.payload,
     })
+}
+
+// Direct reads usually deliver an event. Decode its envelope and payload together,
+// and only inspect the header separately for other message types or invalid events.
+pub(crate) fn read_event(text: Utf8Bytes) -> Result<Option<Event>, Error> {
+    match decode_event(&text) {
+        Ok(event) => Ok(Some(event)),
+        Err(error) => match read_incoming(text)? {
+            Some(Incoming::Event(_)) => Err(error),
+            Some(Incoming::Response { .. }) => Err(Error::Protocol("unsolicited Rex response")),
+            None => Ok(None),
+        },
+    }
+}
+
+pub(crate) fn read_incoming(text: Utf8Bytes) -> Result<Option<Incoming>, Error> {
+    let header: Header = serde_json::from_str(&text)?;
+    match header.kind {
+        Kind::Event => Ok(Some(Incoming::Event(text))),
+        Kind::Response => Ok(Some(Incoming::Response {
+            id: header
+                .id
+                .ok_or(Error::Protocol("Rex response is missing its ID"))?,
+            error: header.error,
+        })),
+        Kind::Welcome => Err(Error::Protocol("unexpected second Rex welcome")),
+        Kind::Unknown => Ok(None),
+    }
 }
 
 impl Connection {
@@ -173,21 +209,13 @@ impl Connection {
         }
     }
 
-    pub(crate) fn receive(&mut self) -> Result<Option<Incoming>, Error> {
+    pub(crate) fn receive<T>(
+        &mut self,
+        decode: impl Fn(Utf8Bytes) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
         while let Some(text) = self.read()? {
-            let header: Header = serde_json::from_str(&text)?;
-            match header.kind {
-                Kind::Event => return Ok(Some(Incoming::Event(text))),
-                Kind::Response => {
-                    return Ok(Some(Incoming::Response {
-                        id: header
-                            .id
-                            .ok_or(Error::Protocol("Rex response is missing its ID"))?,
-                        error: header.error,
-                    }));
-                }
-                Kind::Welcome => return Err(Error::Protocol("unexpected second Rex welcome")),
-                Kind::Unknown => {}
+            if let Some(message) = decode(text)? {
+                return Ok(Some(message));
             }
         }
         Ok(None)
@@ -200,5 +228,45 @@ impl Connection {
             reason: Utf8Bytes::default(),
         }))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_reads_identify_frames_with_reordered_fields() {
+        let read = |s: &'static str| read_event(Utf8Bytes::from_static(s));
+        let event = read(r#"{"payload":{"type":"future_event"},"seq":1,"type":"event"}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (event.seq, event.kind.as_str(), event.payload),
+            (1, "future_event", Value::Null)
+        );
+        assert!(
+            read(r#"{"payload":{"type":"future_event"},"seq":1,"type":"future_frame"}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            read(r#"{"payload":{"type":"future_event"},"seq":1,"id":"1","type":"response"}"#),
+            Err(Error::Protocol("unsolicited Rex response"))
+        ));
+    }
+
+    #[test]
+    fn direct_reads_report_malformed_events() {
+        for text in [
+            r#"{"type":"event","seq":0,"payload":{"type":"future_event"}}"#,
+            r#"{"type":"event","seq":1,"payload":{}}"#,
+            r#"{"seq":1,"payload":{"type":"future_event"}}"#,
+        ] {
+            assert!(matches!(
+                read_event(Utf8Bytes::from_static(text)),
+                Err(Error::Json(_))
+            ));
+        }
     }
 }
