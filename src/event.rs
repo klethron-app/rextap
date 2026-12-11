@@ -56,7 +56,6 @@ wire_enum! {
 /// A request for this tap to perform a named action. Answer it once with
 /// [`crate::Tap::reply`] or [`crate::Tap::reply_error`] on the tap that received it.
 #[derive(Clone, Copy, Debug)]
-#[non_exhaustive]
 pub struct ActionRequest<'a> {
     /// Identifies this invocation when replying.
     pub call_id: &'a str,
@@ -64,14 +63,6 @@ pub struct ActionRequest<'a> {
     pub name: &'a str,
     /// Caller-supplied arguments, when present.
     pub args: Option<&'a Value>,
-    /// Session the caller wants the action to affect, when specified.
-    pub session_id: Option<&'a str>,
-    /// Block the caller wants the action to affect, when specified.
-    pub block_id: Option<&'a str>,
-    /// What triggered the request.
-    pub origin: ActionOrigin<'a>,
-    /// Client that invoked the action, when supplied by Rex.
-    pub requester: Option<Client<'a>>,
 }
 
 impl<'a> ActionRequest<'a> {
@@ -80,17 +71,6 @@ impl<'a> ActionRequest<'a> {
             call_id: string(p, "call_id")?,
             name: string(p, "action")?,
             args: p.get("args"),
-            session_id: optional_string(p, "session_id")?,
-            block_id: optional_string(p, "block_id")?,
-            origin: optional_string(p, "origin")?
-                .filter(|s| !s.is_empty())
-                .unwrap_or("api")
-                .into(),
-            requester: p
-                .get("requester")
-                .filter(|v| !v.is_null())
-                .map(Client::decode)
-                .transpose()?,
         })
     }
 
@@ -154,7 +134,18 @@ pub enum EventView<'a> {
         client_id: &'a str,
     },
     /// Another client wants this tap to perform an action.
-    ActionRequested(ActionRequest<'a>),
+    ActionRequested {
+        /// Invocation to answer on the receiving tap.
+        request: ActionRequest<'a>,
+        /// Session the caller wants the action to affect, when specified.
+        session_id: Option<&'a str>,
+        /// Block the caller wants the action to affect, when specified.
+        block_id: Option<&'a str>,
+        /// What triggered the request.
+        origin: ActionOrigin<'a>,
+        /// Client that invoked the action, when supplied by Rex.
+        requester: Option<Client<'a>>,
+    },
     /// A request for a client action finished.
     ActionPerformed {
         /// Client asked to perform the action.
@@ -233,7 +224,20 @@ impl Event {
             "client_left" => EventView::ClientLeft {
                 client_id: string(p, "client_id")?,
             },
-            "client_perform_requested" => EventView::ActionRequested(ActionRequest::decode(p)?),
+            "client_perform_requested" => EventView::ActionRequested {
+                request: ActionRequest::decode(p)?,
+                session_id: optional_string(p, "session_id")?,
+                block_id: optional_string(p, "block_id")?,
+                origin: optional_string(p, "origin")?
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("api")
+                    .into(),
+                requester: p
+                    .get("requester")
+                    .filter(|v| !v.is_null())
+                    .map(Client::decode)
+                    .transpose()?,
+            },
             "client_performed" => EventView::ActionPerformed {
                 client_id: string(p, "client_id")?,
                 name: string(p, "action")?,
@@ -267,7 +271,8 @@ impl Event {
         })
     }
 
-    /// Borrow an action request addressed to this tap. Use [`Self::view`] for decode errors.
+    /// Borrow the call ID, action name, and arguments of an action addressed to this tap.
+    /// Use [`Self::view`] for the requester, session, block, origin, and any decode errors.
     #[must_use]
     pub fn action(&self) -> Option<ActionRequest<'_>> {
         (self.kind == "client_perform_requested")

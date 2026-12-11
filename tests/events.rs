@@ -1,7 +1,8 @@
 //! Exercise the public event views with revision 41 control payloads.
 
 use rextap::{
-    ActionOrigin, ActionOutcome, Event, EventView, RawEvent, SessionEvent, Value, client::Transport,
+    ActionOrigin, ActionOutcome, ActionRequest, Event, EventView, RawEvent, SessionEvent, Value,
+    client::Transport,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -29,13 +30,20 @@ fn action_context_and_arguments_borrow_from_the_event() {
             "action":"echo","call_id":"42","requester":client,"args":{"text":"hello"},"block_id":"b","session_id":"s","origin":"palette"
         }),
     );
-    let EventView::ActionRequested(call) = invoked.view().unwrap() else {
+    let EventView::ActionRequested {
+        request: call,
+        session_id,
+        block_id,
+        origin,
+        requester,
+    } = invoked.view().unwrap()
+    else {
         panic!()
     };
     assert_eq!(call.args_as::<Args>().unwrap().unwrap().text, "hello");
-    assert_eq!(call.requester.unwrap().principal.transport, Transport::Unix);
+    assert_eq!(requester.unwrap().principal.transport, Transport::Unix);
     assert_eq!(
-        (call.block_id, call.session_id, call.origin),
+        (block_id, session_id, origin),
         (Some("b"), Some("s"), ActionOrigin::Palette)
     );
     assert!(call.args_as::<u32>().is_err());
@@ -55,7 +63,33 @@ fn action_context_and_arguments_borrow_from_the_event() {
     );
     let call = invoked.action().unwrap();
     assert!(call.args_as::<Args>().unwrap().is_none());
-    assert_eq!(call.origin, ActionOrigin::Api);
+    assert!(matches!(
+        invoked.view(),
+        Ok(EventView::ActionRequested {
+            origin: ActionOrigin::Api,
+            requester: None,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn action_remains_answerable_when_optional_metadata_is_incomplete() {
+    let ev = event(
+        "client_perform_requested",
+        json!({
+            "action":"echo", "call_id":"c1", "args":{"message":"hello"},
+            "requester":{"client_id":"c2"}
+        }),
+    );
+    let ActionRequest {
+        call_id,
+        name,
+        args,
+    } = ev.action().unwrap();
+    assert_eq!((call_id, name), ("c1", "echo"));
+    assert_eq!(args.unwrap()["message"], "hello");
+    assert_eq!(ev.view().unwrap_err().field, "principal");
 }
 
 #[test]
