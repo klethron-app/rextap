@@ -1,0 +1,30 @@
+name: Live Rex on Windows
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - name: Install Rex server 1.0.2-snapshot.3133 (API revision 41)
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP rex-windows.zip
+          $bin = Join-Path $env:RUNNER_TEMP rex-bin
+          # Archive and digest published in Superlogical's WinGet manifest.
+          Invoke-WebRequest -OutFile $zip -Uri 'https://blob.superlogical.com/download/rex/snapshot/b745aef6ad2e9fdd832d63d49aee49311887defd/rex-windows-amd64.zip'
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '4CC2BE52C105828BF74A510BF0D9BA6F700D86C41CD3A108EEF6F45999FAE7F6') {
+            throw 'Unexpected Rex archive digest'
+          }
+          Expand-Archive $zip $bin
+          $bin | Out-File $env:GITHUB_PATH -Append
+      - run: rex version
+      - run: cargo build --locked --examples
+      - name: Watch events and reply to an action over a real named pipe
+        run: python .github/scripts/live-rex-windows.py
