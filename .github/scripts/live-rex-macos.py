@@ -24,16 +24,30 @@ def run(cli, env, *args, check=True):
 
 
 def socket_paths(cli, directory, env):
-    for variable in (None, "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "REX_RUNTIME_DIR"):
+    default = directory / "Library/Application Support/rex/server.sock"
+    for variable, location, mode, suffix in [
+        (None, None, None, default),
+        ("XDG_RUNTIME_DIR", "runtime", 0o700, "rex/server.sock"),
+        ("XDG_STATE_HOME", "state", 0o700, default),
+        ("REX_RUNTIME_DIR", "rex-run", 0o700, "server.sock"),
+        ("XDG_RUNTIME_DIR", "missing", None, None),
+        ("XDG_RUNTIME_DIR", "world-readable", 0o755, None),
+    ]:
         case = env.copy()
+        expected = default
         if variable is not None:
-            override = directory / variable
-            override.mkdir(mode=0o700)
+            override = directory / location
+            if mode is not None:
+                override.mkdir()
+                override.chmod(mode)
             case[variable] = str(override)
+            expected = override / suffix if suffix is not None else None
         offline = run(cli, case, "server", "status", "--json", check=False)
         if offline.returncode == 0:
             raise RuntimeError(f"status unexpectedly found a running server: {offline.stdout}")
-        print(f"{variable or 'default'}: {offline.stderr.strip()}", flush=True)
+        print(f"{variable or 'default'} ({location or 'home'}): {offline.stderr.strip()}", flush=True)
+        if expected is not None and f"dial unix {expected}:" not in offline.stderr:
+            raise AssertionError(f"Expected Rex to use the socket at {expected}")
 
 
 def dump_one_event(env, cli, description):
@@ -63,15 +77,26 @@ def dump_one_event(env, cli, description):
         process.communicate(timeout=10)
 
 
-def subscribe(cli, bundle, directory, env):
-    # Recreate the server bundle layout that Rex.app installs for its user.
-    current = directory / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current"
-    current.mkdir(parents=True)
-    installed = current / "Rex Server.app"
-    installed.symlink_to(bundle, target_is_directory=True)
+def subscribe(cli, directory, env):
+    # Record discovery's invocation at the managed app location, then run the
+    # actual signed binary from the disk image with the same environment.
+    installed = (directory / "Library/Application Support/com.superlogical.rex/RexServer"
+                 / "Versions/Current/Rex Server.app/Contents/MacOS/rex")
+    installed.parent.mkdir(parents=True)
+    trace = directory / "cli-args"
+    installed.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$@" >> "$REXTAP_SMOKE_TRACE"\n'
+        'exec "$REXTAP_SMOKE_CLI" "$@"\n'
+    )
+    installed.chmod(0o700)
+    env = env | {"REXTAP_SMOKE_TRACE": str(trace), "REXTAP_SMOKE_CLI": str(cli)}
     (directory / "empty-path").mkdir()
     config = directory / "init.lua"
     config.touch()
+    socket = directory / "Library/Application Support/rex/server.sock"
+    offline = run(cli, env, "server", "status", "--json", check=False)
+    if offline.returncode == 0 or f"dial unix {socket}:" not in offline.stderr:
+        raise RuntimeError("The test requires its own unused socket under the temporary home")
     server = subprocess.Popen(
         [cli, "server", "run", "--restore=false", "--config", config,
          "--state-dir", directory / "state"],
@@ -90,7 +115,14 @@ def subscribe(cli, bundle, directory, env):
             raise TimeoutError("Rex failed to start")
         info = json.loads(status.stdout)
         print("Live primary listener:", info.get("endpoint"), info.get("listeners"), flush=True)
+        primary = next(item for item in info["listeners"] if item.get("primary"))
+        if str(socket) not in primary["addresses"] or not socket.is_socket():
+            raise AssertionError(f"Expected the primary socket at {socket}")
         dump_one_event(env, cli, "bundled CLI off PATH")
+        args = trace.read_text().splitlines()
+        if args != ["--autostart=false", "server", "status", "--json"]:
+            raise AssertionError(f"Unexpected arguments passed to bundled CLI: {args!r}")
+        print("Recorded the managed CLI invocation:", args, flush=True)
         installed.unlink()
         dump_one_event(env, cli, "socket only")
     finally:
@@ -110,4 +142,4 @@ if __name__ == "__main__":
         if sys.argv[1] == "paths":
             socket_paths(cli, directory, env)
         else:
-            subscribe(cli, bundle, directory, env)
+            subscribe(cli, directory, env)
