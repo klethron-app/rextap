@@ -22,12 +22,34 @@ pub(crate) fn endpoint_path(path: &Path) -> io::Result<Cow<'_, Path>> {
             "expected an absolute unix:// socket path",
         ));
     }
-    Ok(Cow::Borrowed(path))
+    // Rex percent-escapes Unix listener URIs, including the space in macOS's
+    // Application Support. Native paths above retain their literal bytes.
+    let bytes: Cow<'_, [u8]> = percent_encoding::percent_decode(bytes).into();
+    Ok(match bytes {
+        Cow::Borrowed(bytes) => Cow::Borrowed(Path::new(OsStr::from_bytes(bytes))),
+        Cow::Owned(bytes) => {
+            use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+            Cow::Owned(OsString::from_vec(bytes).into())
+        }
+    })
 }
 
 #[cfg(unix)]
 pub(crate) fn connect(path: &Path) -> io::Result<LocalStream> {
     LocalStream::connect(endpoint_path(path)?)
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+
+    #[test]
+    fn rex_uris_decode_once_and_native_paths_keep_literal_percent_signs() {
+        let native = Path::new("/Library/Application Support/100% ready/%20.sock");
+        let uri = Path::new("unix:///Library/Application%20Support/100%25%20ready/%2520.sock");
+        assert_eq!(endpoint_path(uri).unwrap().as_ref(), native);
+        assert_eq!(endpoint_path(native).unwrap().as_ref(), native);
+    }
 }
 
 #[cfg(windows)]

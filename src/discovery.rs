@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    env,
+    env, io,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
@@ -10,6 +10,11 @@ use std::{
 use serde::Deserialize;
 
 use crate::transport::endpoint_path;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(unix)]
 const LOCAL_TRANSPORT: &str = "unix";
@@ -23,7 +28,7 @@ pub enum DiscoveryError {
     /// Rex's configured destination requires a host lookup or remote connection.
     #[error("local Rex discovery requires a local socket or named pipe")]
     NonLocalServer,
-    /// The operating system could not execute the `rex` command on `PATH`.
+    /// The operating system found the Rex CLI but could not run it.
     #[error("running rex server status: {0}")]
     Command(#[from] std::io::Error),
     /// The CLI reported a failure, for example when Rex is not running.
@@ -40,35 +45,70 @@ pub enum DiscoveryError {
     /// Rex reported no control listener usable on this machine.
     #[error("Rex reported no local control listener")]
     NoLocalListener,
+    /// The platform could not determine the personal server's default endpoint.
+    #[error("locating the personal Rex endpoint: {0}")]
+    Platform(#[source] io::Error),
 }
 
 /// Find the Unix socket or Windows named pipe for the local Rex server.
 ///
 /// An explicit local `REX_SERVER` returns its path directly, even if the
-/// server is offline. With no override, this runs
-/// `rex --autostart=false server status --json` using the executable on `PATH`.
-/// It prefers the primary listener, then the first usable local control listener.
+/// server is offline. Otherwise, rextap asks the installed CLI for the primary
+/// local listener using `rex --autostart=false server status --json`. If needed
+/// it selects the first usable local listener in that report.
+///
+/// The CLI search tries `PATH`, then `REX_BIN_DIR`. On Unix it also checks
+/// `~/.local/bin/rex`, and on macOS the current server installed by Rex.app.
+/// If the CLI is missing, discovery returns the expected personal socket or
+/// pipe path, honoring `REX_RUNTIME_DIR`. Connecting establishes whether a
+/// server is listening there.
 ///
 /// # Errors
 /// Returns an error for a remote destination or host label, a failed status
-/// command, malformed status JSON, or a status with no usable local endpoint.
+/// command, malformed status JSON, a status with no usable local listener,
+/// or a platform error determining the default endpoint.
 pub fn discover_endpoint() -> Result<PathBuf, DiscoveryError> {
     if let Some(target) = env::var_os("REX_SERVER").filter(|target| !target.is_empty()) {
         return local_path(Path::new(&target))
             .map(Cow::into_owned)
             .ok_or(DiscoveryError::NonLocalServer);
     }
-    let output = Command::new("rex")
+    if let Some(path) = cli_endpoint(Path::new("rex"))? {
+        return Ok(path);
+    }
+    if let Some(bin) = configured_path("REX_BIN_DIR").filter(|p| p.is_absolute())
+        && let Some(path) = cli_endpoint(&bin.join("rex"))?
+    {
+        return Ok(path);
+    }
+    #[cfg(unix)]
+    return unix::discover();
+    #[cfg(windows)]
+    windows::fallback_endpoint()
+}
+
+fn configured_path(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn cli_endpoint(executable: &Path) -> Result<Option<PathBuf>, DiscoveryError> {
+    let output = match Command::new(executable)
         .args(["--autostart=false", "server", "status", "--json"])
         .env_remove("REX_SERVER")
-        .output()?;
+        .output()
+    {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        output => output?,
+    };
     if !output.status.success() {
         return Err(DiscoveryError::CommandFailed {
             status: output.status,
             message: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
-    status_path(&output.stdout)
+    status_path(&output.stdout).map(Some)
 }
 
 #[derive(Deserialize)]

@@ -14,9 +14,17 @@ cargo run --quiet --example dump
 
 To watch one session, find its full ID with `rex ls -q --short=false`, then run `cargo run --quiet --example dump -- --session SESSION_ID`.
 
-Both examples use `discover_endpoint()` when you omit the endpoint. A local `REX_SERVER` supplies the path directly. Otherwise rextap runs `rex --autostart=false server status --json` on your `PATH` and chooses the primary local control listener, or the first available local listener. This also handles a custom `REX_RUNTIME_DIR`.
+Both examples use `discover_endpoint()` when you omit the endpoint. Set `REX_SERVER` to a local socket or pipe to choose it directly. Otherwise rextap asks Rex for its primary local listener with `rex --autostart=false server status --json`. It looks for the CLI on `PATH`, in `REX_BIN_DIR`, then in `~/.local/bin` on Unix. On macOS it also checks the current server installed by Rex.app.
 
-You can pass the native path or the local endpoint printed by `rex server status` directly. This works independently of the Rex CLI.
+If the CLI is missing, rextap uses the personal server’s expected endpoint. On Unix, `REX_RUNTIME_DIR` takes precedence and names the directory containing `server.sock`.
+
+| Platform | Personal endpoint without the CLI |
+| --- | --- |
+| macOS | `~/Library/Application Support/rex/server.sock`, or `$XDG_RUNTIME_DIR/rex/server.sock` with a usable XDG runtime directory. |
+| Linux and other Unix | `$XDG_RUNTIME_DIR/rex/server.sock` or `/run/user/<uid>/rex/server.sock`. Without a usable runtime directory, Rex uses `$XDG_STATE_HOME/rex/run/server.sock` or `~/.local/state/rex/run/server.sock`. |
+| Windows | `\\.\pipe\rex-<SID>`, using the Windows account’s security identifier. A custom `REX_RUNTIME_DIR` adds a directory-specific suffix. |
+
+You can also pass a native path or the local endpoint URI printed by `rex server status` directly.
 
 ```sh
 cargo run --quiet --example dump -- /run/user/1000/rex/server.sock
