@@ -253,3 +253,30 @@ fn closing_the_tap_sends_a_websocket_close() {
         |path| Tap::connect(path, "session:test").unwrap().close().unwrap(),
     );
 }
+
+#[test]
+fn server_wide_subscriptions_deliver_events_received_during_attach() {
+    use rextap::Subscription;
+
+    for (scope, subscription) in [
+        ("session", Subscription::Sessions),
+        ("all", Subscription::All),
+    ] {
+        with_peer(
+            move |peer| {
+                let attach = peer.request("session.attach_all");
+                assert_eq!(attach["payload"], json!({ "event_scope": scope }));
+                peer.event(
+                    1,
+                    "session_created",
+                    &json!({"session":{"session_id":"s","label":"work"}}),
+                );
+                peer.ack(&attach, 1);
+            },
+            |path| {
+                let mut tap = Tap::subscribe(path, subscription).unwrap();
+                assert_eq!(tap.next_event().unwrap().unwrap().kind, "session_created");
+            },
+        );
+    }
+}

@@ -103,7 +103,19 @@ impl Event {
     }
 }
 
-/// A single blocking control connection attached to one session.
+/// Which changes a [`Tap`] receives from a Rex server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Subscription<'a> {
+    /// Join one session by its full ID and receive its layout, client, and block events.
+    Session(&'a str),
+    /// Watch session lifecycles and layout changes across the server.
+    Sessions,
+    /// Watch every session, including block events and server-wide client activity.
+    All,
+}
+
+/// A blocking stream of events from a Rex server, read on the calling thread.
 pub struct Tap {
     connection: Option<Connection>,
     client_id: String,
@@ -119,7 +131,18 @@ impl Tap {
     /// # Errors
     /// Returns an error if connecting, negotiating, or attaching fails.
     pub fn connect(socket: impl AsRef<Path>, session_id: &str) -> Result<Self, Error> {
-        Self::from_stream(UnixStream::connect(socket)?, session_id)
+        Self::subscribe(socket, Subscription::Session(session_id))
+    }
+
+    /// Open a local Unix socket and start receiving the selected events.
+    ///
+    /// # Errors
+    /// Returns an error if connecting, negotiating, or subscribing fails.
+    pub fn subscribe(
+        socket: impl AsRef<Path>,
+        subscription: Subscription<'_>,
+    ) -> Result<Self, Error> {
+        Self::subscribe_stream(UnixStream::connect(socket)?, subscription)
     }
 
     /// Subscribe using an already-connected, blocking Unix stream.
@@ -129,6 +152,18 @@ impl Tap {
     /// # Errors
     /// Returns an error if negotiating the connection or attaching fails.
     pub fn from_stream(stream: UnixStream, session_id: &str) -> Result<Self, Error> {
+        Self::subscribe_stream(stream, Subscription::Session(session_id))
+    }
+
+    /// Subscribe on an already-connected, blocking Unix stream.
+    /// Keep a cloned stream if another thread needs to interrupt a blocked read.
+    ///
+    /// # Errors
+    /// Returns an error if negotiating the connection or subscribing fails.
+    pub fn subscribe_stream(
+        stream: UnixStream,
+        subscription: Subscription<'_>,
+    ) -> Result<Self, Error> {
         let (connection, client_id) = Connection::open(stream)?;
         let mut tap = Self {
             connection: Some(connection),
@@ -137,7 +172,17 @@ impl Tap {
             events: VecDeque::new(),
             queued_bytes: 0,
         };
-        tap.request("session.attach", json!({ "session_id": session_id }))?;
+        match subscription {
+            Subscription::Session(session_id) => {
+                tap.request("session.attach", json!({ "session_id": session_id }))?;
+            }
+            Subscription::Sessions => {
+                tap.request("session.attach_all", json!({ "event_scope": "session" }))?;
+            }
+            Subscription::All => {
+                tap.request("session.attach_all", json!({ "event_scope": "all" }))?;
+            }
+        }
         Ok(tap)
     }
 
