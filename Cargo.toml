@@ -3,7 +3,8 @@ name = "rextap"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
-description = "Unofficial blocking client for Rex session events and action replies over Unix sockets"
+description = "Typed Rust client for Rex server, session and block events and client actions over Unix sockets"
+repository = "https://github.com/klethron-app/rextap"
 
 [lints.rust]
 warnings = "deny"

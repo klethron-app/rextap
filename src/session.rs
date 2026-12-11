@@ -1,5 +1,3 @@
-//! Changes to the windows, blocks, and clients in a session.
-
 //! Changes to the windows, blocks, and attached clients in a Rex session.
 
 use crate::{

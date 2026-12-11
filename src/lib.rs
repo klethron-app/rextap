@@ -1,4 +1,9 @@
 #![doc = include_str!("../README.md")]
+//!
+//! [`Tap`] receives owned [`Event`]s. [`Event::view`] borrows a typed [`EventView`].
+//! [`Event::terminal`] and [`Event::action`] select two common cases.
+//! See [`session`] for layout changes, [`block`] for creator reports, and
+//! [`client`] for the programs attached to the server.
 #![cfg(unix)]
 
 mod reply;
@@ -106,7 +111,7 @@ pub struct Tap {
 }
 
 impl Tap {
-    /// Open a local Rex socket and subscribe to the given session ID.
+    /// Join one session by its full ID, such as `session:<uuid>`, over a Unix socket.
     /// Events received while attaching are delivered by [`Self::next_event`].
     ///
     /// # Errors
@@ -116,6 +121,8 @@ impl Tap {
     }
 
     /// Open a local Unix socket and start receiving the selected events.
+    /// Pass the filesystem path shown by `rex server status` without its `unix://` prefix.
+    /// Delivery starts at subscription time.
     ///
     /// # Errors
     /// Returns an error if connecting, negotiating, or subscribing fails.
@@ -167,13 +174,14 @@ impl Tap {
         Ok(tap)
     }
 
-    /// The ID other clients can use to target this connection.
+    /// The ID another client passes to `client.perform` to invoke an action on this tap.
     #[must_use]
     pub fn client_id(&self) -> &str {
         &self.client_id
     }
 
-    /// Block for the next event. Returns `None` after a clean WebSocket close.
+    /// Read the next event in delivery order, blocking until one arrives.
+    /// Match [`Event::view`] to handle it. A clean peer close returns `None`.
     ///
     /// # Errors
     /// Reports an unexpected disconnect, malformed message, or transport failure.

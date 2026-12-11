@@ -266,6 +266,19 @@ impl Event {
 
     /// Borrow the typed contents of this event. New event names retain their raw fields.
     ///
+    /// ```
+    /// use rextap::{Event, EventDecodeError, EventView, SessionEvent};
+    ///
+    /// fn show_rename(event: &Event) -> Result<(), EventDecodeError> {
+    ///     if let EventView::Session {
+    ///         session_id, event: SessionEvent::WindowLabelChanged { window_id, label },
+    ///     } = event.view()? {
+    ///         println!("{session_id} renamed {window_id} to {label}");
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
     /// # Errors
     /// A known event with missing or malformed fields returns [`EventDecodeError`].
     /// The tap can continue receiving events.
