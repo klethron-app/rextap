@@ -1,4 +1,4 @@
-//! A blocking client for Rex session events and action replies over Unix sockets.
+#![doc = include_str!("../README.md")]
 #![cfg(unix)]
 
 mod wire;
