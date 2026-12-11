@@ -7,12 +7,16 @@ use std::{
 
 use rextap::{Subscription, Tap};
 
-const USAGE: &str = "usage: dump SOCKET [SESSION_ID]";
+const USAGE: &str = "usage: dump [ENDPOINT [SESSION_ID]] or dump --session SESSION_ID";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
-    let socket = args.next().ok_or(USAGE)?;
-    let session_id = args.next();
+    let first = args.next();
+    let (endpoint, session_id) = if first.as_deref() == Some(std::ffi::OsStr::new("--session")) {
+        (None, Some(args.next().ok_or(USAGE)?))
+    } else {
+        (first, args.next())
+    };
     if args.next().is_some() {
         return Err(USAGE.into());
     }
@@ -21,7 +25,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         None => Subscription::All,
     };
 
-    let mut tap = Tap::subscribe(socket, subscription)?;
+    let mut tap = match endpoint {
+        Some(path) => Tap::subscribe(path, subscription)?,
+        None => Tap::subscribe_local(subscription)?,
+    };
     let mut output = io::stdout().lock();
     let mut line = Vec::new();
     while let Some(event) = tap.next_event()? {
