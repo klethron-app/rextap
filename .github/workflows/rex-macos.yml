@@ -1,0 +1,28 @@
+name: Live Rex on macOS
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Mount the released Rex 1.0.0 (2275) app
+        run: |
+          curl -fLsS --retry 3 'https://dl.superlogical.com/public/rex-app/stable/Rex-1.0.0-2275.dmg' -o "$RUNNER_TEMP/Rex.dmg"
+          echo "6c3919eec1b5cca825a98fcbbcc49369d9663ae091cf3ec81db4a14d40a46dbd  $RUNNER_TEMP/Rex.dmg" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/rex-dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/rex-dmg" "$RUNNER_TEMP/Rex.dmg"
+      - name: Read the CLI location and default socket paths
+        run: python3 .github/scripts/live-rex-macos.py paths "$RUNNER_TEMP/rex-dmg/Rex.app"
+      - run: rustup toolchain install
+      - run: cargo build --locked --example dump
+      - name: Discover a live Rex through the installed app and the socket alone
+        run: python3 .github/scripts/live-rex-macos.py subscribe "$RUNNER_TEMP/rex-dmg/Rex.app"
+      - name: Detach the disk image
+        if: always()
+        run: hdiutil detach "$RUNNER_TEMP/rex-dmg" || true
