@@ -2,7 +2,23 @@
 #![cfg(unix)]
 
 mod reply;
+#[macro_use]
+mod wire_enum;
+
+pub mod block;
+pub mod client;
+mod event;
+mod fields;
+pub mod session;
 mod wire;
+
+pub use block::{BlockEvent, TerminalEvent};
+pub use client::{Client, ConnectionState, Principal};
+pub use event::{
+    ActionFailure, ActionOrigin, ActionOutcome, ActionRequest, Event, EventView, RawEvent,
+};
+pub use fields::EventDecodeError;
+pub use session::SessionEvent;
 
 use std::collections::VecDeque;
 use std::os::unix::net::UnixStream;
@@ -65,44 +81,6 @@ pub enum Error {
         /// Human-readable server error message.
         message: String,
     },
-}
-
-/// A Rex event in wire order, including event kinds introduced by newer servers.
-#[derive(Debug)]
-pub struct Event {
-    /// Server-assigned event sequence number.
-    pub seq: u64,
-    /// Outer event type, for example `session_event`.
-    pub kind: String,
-    /// The original event payload, or JSON null when absent.
-    pub payload: Value,
-}
-
-/// A borrowed view of a `client_perform_requested` event.
-#[derive(Clone, Copy, Debug)]
-pub struct ActionRequest<'a> {
-    /// Pass this ID to [`Tap::reply`] or [`Tap::reply_error`] on the receiving tap.
-    pub call_id: &'a str,
-    /// Name of the action to perform.
-    pub name: &'a str,
-    /// Arguments supplied by the caller. Rex may omit them for a no-argument action.
-    pub args: Option<&'a Value>,
-}
-
-impl Event {
-    /// Read this event as an action request. The full payload, including the
-    /// requester and optional session and block IDs, is available in [`Self::payload`].
-    #[must_use]
-    pub fn action(&self) -> Option<ActionRequest<'_>> {
-        if self.kind != "client_perform_requested" {
-            return None;
-        }
-        Some(ActionRequest {
-            call_id: self.payload.get("call_id")?.as_str()?,
-            name: self.payload.get("action")?.as_str()?,
-            args: self.payload.get("args"),
-        })
-    }
 }
 
 /// Which changes a [`Tap`] receives from a Rex server.

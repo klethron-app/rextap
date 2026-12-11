@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use rextap::{Error, Tap};
+use rextap::{Error, EventView, SessionEvent, Tap};
 use serde_json::{Value, json};
 use tungstenite::{
     Message, WebSocket,
@@ -90,7 +90,7 @@ fn interleaved_events_and_action_replies_share_one_connection() {
             peer.event(
                 1,
                 "session_event",
-                &json!({"session_id":"session:test", "event":{"type":"window_label_changed"}}),
+                &json!({"session_id":"session:test", "event":{"type":"window_label_changed","payload":{"window_id":"w1","label":"build"}}}),
             );
             peer.ack(&attach, 1);
 
@@ -129,6 +129,16 @@ fn interleaved_events_and_action_replies_share_one_connection() {
             assert_eq!(event.seq, 1);
             assert_eq!(event.kind, "session_event");
             assert_eq!(event.payload["event"]["type"], "window_label_changed");
+            assert!(matches!(
+                event.view(),
+                Ok(EventView::Session {
+                    session_id: "session:test",
+                    event: SessionEvent::WindowLabelChanged {
+                        window_id: "w1",
+                        label: "build"
+                    }
+                })
+            ));
             assert!(event.action().is_none());
 
             let event = tap.next_event().unwrap().unwrap();
