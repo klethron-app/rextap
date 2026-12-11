@@ -26,6 +26,8 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 
 [target.'cfg(unix)'.dependencies]
 percent-encoding = "2"
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(unix)'.dev-dependencies]

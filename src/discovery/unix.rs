@@ -1,6 +1,5 @@
 use std::{
-    env, fs, io,
-    os::unix::fs::MetadataExt,
+    env, io,
     path::{Path, PathBuf},
 };
 
@@ -21,22 +20,11 @@ pub(super) fn discover() -> Result<PathBuf, DiscoveryError> {
         }
     }
 
-    let runtime = if let Some(dir) = configured_path("REX_RUNTIME_DIR") {
-        std::path::absolute(dir).map_err(DiscoveryError::Platform)?
-    } else if let Some(dir) = configured_path("XDG_RUNTIME_DIR").filter(|p| private_runtime_dir(p))
-    {
-        dir.join("rex")
-    } else {
-        default_runtime(home.as_deref())?
+    let runtime = match configured_path("REX_RUNTIME_DIR") {
+        Some(dir) => std::path::absolute(dir).map_err(DiscoveryError::Platform)?,
+        None => default_runtime(home.as_deref())?,
     };
     Ok(runtime.join("server.sock"))
-}
-
-fn private_runtime_dir(dir: &Path) -> bool {
-    dir.is_absolute()
-        && fs::metadata(dir).is_ok_and(|m| {
-            m.is_dir() && m.uid() == rustix::process::getuid().as_raw() && m.mode() & 0o777 == 0o700
-        })
 }
 
 fn home_directory(home: Option<&Path>) -> Result<&Path, DiscoveryError> {
@@ -47,12 +35,25 @@ fn home_directory(home: Option<&Path>) -> Result<&Path, DiscoveryError> {
 
 #[cfg(target_os = "macos")]
 fn default_runtime(home: Option<&Path>) -> Result<PathBuf, DiscoveryError> {
+    if let Some(xdg) = configured_path("XDG_RUNTIME_DIR") {
+        return std::path::absolute(xdg.join("rex")).map_err(DiscoveryError::Platform);
+    }
     Ok(home_directory(home)?.join("Library/Application Support/rex"))
 }
 
 #[cfg(not(target_os = "macos"))]
 fn default_runtime(home: Option<&Path>) -> Result<PathBuf, DiscoveryError> {
+    use std::{fs, os::unix::fs::MetadataExt};
+
     let uid = rustix::process::getuid().as_raw();
+    let private_runtime_dir = |dir: &Path| {
+        dir.is_absolute()
+            && fs::metadata(dir)
+                .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o777 == 0o700)
+    };
+    if let Some(dir) = configured_path("XDG_RUNTIME_DIR").filter(|p| private_runtime_dir(p)) {
+        return Ok(dir.join("rex"));
+    }
     let run_user = PathBuf::from(format!("/run/user/{uid}"));
     if private_runtime_dir(&run_user) {
         return Ok(run_user.join("rex"));

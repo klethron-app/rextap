@@ -38,8 +38,6 @@ fn local_discovery() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let xdg = home.join("xdg");
-    fs::create_dir(&xdg).unwrap();
-    fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
     let mut probe = Command::new(env::current_exe().unwrap());
     probe
         .args(["--exact", "local_discovery"])
@@ -53,6 +51,10 @@ fn local_discovery() {
         &home.join("Library/Application Support/rex/server.sock"),
     );
     probe.env("XDG_RUNTIME_DIR", &xdg);
+    #[cfg(target_os = "macos")]
+    expect(&mut probe, &xdg.join("rex/server.sock"));
+    fs::create_dir(&xdg).unwrap();
+    fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
     expect(&mut probe, &xdg.join("rex/server.sock"));
     probe.env("REX_RUNTIME_DIR", home.join("custom"));
     expect(&mut probe, &home.join("custom/server.sock"));

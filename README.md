@@ -20,7 +20,7 @@ If the CLI is missing, rextap uses the personal server’s expected endpoint. On
 
 | Platform | Personal endpoint without the CLI |
 | --- | --- |
-| macOS | `~/Library/Application Support/rex/server.sock`, or `$XDG_RUNTIME_DIR/rex/server.sock` with a usable XDG runtime directory. |
+| macOS | `~/Library/Application Support/rex/server.sock`, or `$XDG_RUNTIME_DIR/rex/server.sock` when `XDG_RUNTIME_DIR` is set. |
 | Linux and other Unix | `$XDG_RUNTIME_DIR/rex/server.sock` or `/run/user/<uid>/rex/server.sock`. Without a usable runtime directory, Rex uses `$XDG_STATE_HOME/rex/run/server.sock` or `~/.local/state/rex/run/server.sock`. |
 | Windows | `\\.\pipe\rex-<SID>`, using the Windows account’s security identifier. A custom `REX_RUNTIME_DIR` adds a directory-specific suffix. |
 
