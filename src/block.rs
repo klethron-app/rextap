@@ -1,5 +1,11 @@
 //! Events emitted by Rex block creators, including the built-in terminal.
 
+mod creators;
+
+pub use creators::{
+    AudioBackend, AudioFlavor, AudioProblem, AudioSource, AudioStatus, BlockEventView,
+};
+
 use std::{iter::FusedIterator, marker::PhantomData};
 
 use serde::Deserialize;
@@ -234,16 +240,19 @@ pub struct ProgramResumeRecord<'a> {
     pub untrusted_reason: Option<&'a str>,
 }
 
-/// Borrowed entries of a terminal report, decoded as the caller iterates.
+/// Borrowed entries of a block report, decoded as the caller iterates.
 /// Each item is a `Result` so a malformed entry can be handled independently.
 #[derive(Clone, Copy, Debug)]
-pub struct TerminalItems<'a, T> {
+pub struct BlockItems<'a, T> {
     items: &'a [Value],
     field: &'static str,
     marker: PhantomData<fn() -> T>,
 }
 
-impl<'a, T> TerminalItems<'a, T> {
+/// Borrowed entries of a terminal report.
+pub type TerminalItems<'a, T> = BlockItems<'a, T>;
+
+impl<'a, T> BlockItems<'a, T> {
     fn new(items: &'a Value, field: &'static str) -> Result<Self, EventDecodeError> {
         Ok(Self {
             items: items
@@ -255,7 +264,7 @@ impl<'a, T> TerminalItems<'a, T> {
     }
 }
 
-impl<'a, T: Deserialize<'a>> Iterator for TerminalItems<'a, T> {
+impl<'a, T: Deserialize<'a>> Iterator for BlockItems<'a, T> {
     type Item = Result<T, EventDecodeError>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -268,8 +277,8 @@ impl<'a, T: Deserialize<'a>> Iterator for TerminalItems<'a, T> {
     }
 }
 
-impl<'a, T: Deserialize<'a>> ExactSizeIterator for TerminalItems<'a, T> {}
-impl<'a, T: Deserialize<'a>> FusedIterator for TerminalItems<'a, T> {}
+impl<'a, T: Deserialize<'a>> ExactSizeIterator for BlockItems<'a, T> {}
+impl<'a, T: Deserialize<'a>> FusedIterator for BlockItems<'a, T> {}
 
 /// An event emitted by `com.superlogical.terminal`.
 #[derive(Clone, Copy, Debug)]
@@ -298,9 +307,9 @@ pub enum TerminalEvent<'a> {
         /// Completeness of this scan.
         status: PortScanStatus<'a>,
         /// Listening sockets found in this scan.
-        ports: TerminalItems<'a, ListeningPort<'a>>,
+        ports: BlockItems<'a, ListeningPort<'a>>,
         /// Processes holding the sockets.
-        processes: TerminalItems<'a, TerminalProcess<'a>>,
+        processes: BlockItems<'a, TerminalProcess<'a>>,
         /// Whether Rex left entries out to fit the message.
         truncated: bool,
         /// Stored full scan ID for `blob_read`, when available.
@@ -313,12 +322,12 @@ pub enum TerminalEvent<'a> {
         /// New foreground process, when known.
         foreground: Option<TerminalProcess<'a>>,
         /// Ancestors between the foreground process and the terminal's program.
-        ancestors: Option<TerminalItems<'a, TerminalProcess<'a>>>,
+        ancestors: Option<BlockItems<'a, TerminalProcess<'a>>>,
     },
     /// Rex replaced the terminal's list of resumable programs.
     ProgramResumeChanged {
         /// Entire new list of resume records.
-        records: TerminalItems<'a, ProgramResumeRecord<'a>>,
+        records: BlockItems<'a, ProgramResumeRecord<'a>>,
         /// Cause of the update.
         reason: ProgramChangeReason<'a>,
     },
@@ -334,7 +343,7 @@ pub enum TerminalEvent<'a> {
     /// Rex removed program status records.
     ProgramStatusRemoved {
         /// IDs of the removed tasks.
-        ids: TerminalItems<'a, &'a str>,
+        ids: BlockItems<'a, &'a str>,
         /// Cause of the removal.
         reason: ProgramChangeReason<'a>,
     },
@@ -416,11 +425,18 @@ fn optional<'a, T: Deserialize<'a>>(
         .transpose()
 }
 
-fn items<'a, T>(
+fn items<'a, T>(p: &'a Value, name: &'static str) -> Result<BlockItems<'a, T>, EventDecodeError> {
+    BlockItems::new(value(p, name)?, name)
+}
+
+fn optional_items<'a, T>(
     p: &'a Value,
     name: &'static str,
-) -> Result<TerminalItems<'a, T>, EventDecodeError> {
-    TerminalItems::new(value(p, name)?, name)
+) -> Result<Option<BlockItems<'a, T>>, EventDecodeError> {
+    p.get(name)
+        .filter(|v| !v.is_null())
+        .map(|v| BlockItems::new(v, name))
+        .transpose()
 }
 
 fn copied(p: &Value) -> Result<CopiedText<'_>, EventDecodeError> {
@@ -436,7 +452,7 @@ impl<'a> BlockEvent<'a> {
     ///
     /// # Errors
     /// Reports fields of known events with missing or malformed data. Variable-length
-    /// lists decode their entries on demand through [`TerminalItems`].
+    /// lists decode their entries on demand through [`BlockItems`].
     pub fn terminal(&self) -> Result<Option<TerminalEvent<'a>>, EventDecodeError> {
         if self.creator_name != "com.superlogical.terminal" {
             return Ok(None);
@@ -468,11 +484,7 @@ impl<'a> BlockEvent<'a> {
             "process_changed" => TerminalEvent::ProcessChanged {
                 generation: unsigned(p, "generation")?,
                 foreground: required(p, "foreground", "a process record or null")?,
-                ancestors: p
-                    .get("ancestors")
-                    .filter(|v| !v.is_null())
-                    .map(|v| TerminalItems::new(v, "ancestors"))
-                    .transpose()?,
+                ancestors: optional_items(p, "ancestors")?,
             },
             "program_resume_changed" => TerminalEvent::ProgramResumeChanged {
                 records: items(p, "records")?,
