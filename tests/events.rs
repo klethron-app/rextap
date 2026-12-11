@@ -195,3 +195,14 @@ fn unknowns_survive_at_each_level_and_malformed_fields_are_named() {
     assert_eq!(broken.view().unwrap_err().field, "label");
     assert_eq!(broken.payload["session"]["label"], true);
 }
+
+#[test]
+fn json_output_keeps_the_control_envelope_and_unknown_payload() {
+    let ev = event("future", json!({"message":"one\ntwo","extra":[42]}));
+    let line = serde_json::to_string(&ev).unwrap();
+    assert_eq!(line.lines().count(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!({"type":"event","seq":1,"payload":{"type":"future","payload":ev.payload}})
+    );
+}

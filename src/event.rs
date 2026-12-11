@@ -1,3 +1,5 @@
+use serde::{Serialize, Serializer};
+
 use crate::{
     Client, EventDecodeError, SessionEvent, Value,
     fields::{optional_string, string, unsigned, value},
@@ -5,7 +7,9 @@ use crate::{
 };
 
 /// An event received from Rex. Call [`Self::view`] to match on its meaning.
-/// Keeping the event also keeps its original JSON fields available.
+/// Keeping the event also keeps its original JSON fields available. Serializing it
+/// writes the Rex control envelope, including its sequence number. An omitted
+/// payload is serialized as JSON null.
 #[derive(Debug)]
 pub struct Event {
     /// Sequence number on this connection, in delivery order.
@@ -16,10 +20,29 @@ pub struct Event {
     pub payload: Value,
 }
 
-/// The name and contents of an event this version of rextap does not recognize.
-#[derive(Clone, Copy, Debug, PartialEq)]
+impl Serialize for Event {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            r#type: &'static str,
+            seq: u64,
+            payload: RawEvent<'a>,
+        }
+
+        Envelope {
+            r#type: "event",
+            seq: self.seq,
+            payload: self.raw(),
+        }
+        .serialize(serializer)
+    }
+}
+
+/// A Rex event name and its payload, including names this library does not recognize.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct RawEvent<'a> {
     /// Event name within its server, session, or block creator.
+    #[serde(rename = "type")]
     pub kind: &'a str,
     /// Original fields as received from Rex.
     pub payload: &'a Value,
@@ -187,6 +210,16 @@ pub enum EventView<'a> {
 }
 
 impl Event {
+    /// Borrow the outer event name and payload. Serializing this view gives the
+    /// compact event object printed by `rex events --json`.
+    #[must_use]
+    pub fn raw(&self) -> RawEvent<'_> {
+        RawEvent {
+            kind: &self.kind,
+            payload: &self.payload,
+        }
+    }
+
     /// Borrow the typed contents of this event. New event names retain their raw fields.
     ///
     /// # Errors
@@ -267,7 +300,7 @@ impl Event {
                 size: unsigned(p, "size")?,
                 session_id: optional_string(p, "session_id")?,
             },
-            kind => EventView::Unknown(RawEvent { kind, payload: p }),
+            _ => EventView::Unknown(self.raw()),
         })
     }
 
