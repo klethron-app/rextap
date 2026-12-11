@@ -12,10 +12,11 @@ mod fields;
 pub mod session;
 mod wire;
 
-pub use block::{BlockEvent, TerminalEvent};
+pub use block::{BlockEvent, BlockEventView, TerminalEvent};
 pub use client::{Client, ConnectionState, Principal};
 pub use event::{
     ActionFailure, ActionOrigin, ActionOutcome, ActionRequest, Event, EventView, RawEvent,
+    TerminalReport,
 };
 pub use fields::EventDecodeError;
 pub use session::SessionEvent;

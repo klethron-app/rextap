@@ -1,7 +1,7 @@
 use serde::{Serialize, Serializer};
 
 use crate::{
-    Client, EventDecodeError, SessionEvent, Value,
+    Client, EventDecodeError, SessionEvent, TerminalEvent, Value, block,
     fields::{optional_string, string, unsigned, value},
     session,
 };
@@ -209,7 +209,51 @@ pub enum EventView<'a> {
     Unknown(RawEvent<'a>),
 }
 
+/// A terminal event together with the session and block where it happened.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct TerminalReport<'a> {
+    /// Session that contains the terminal.
+    pub session_id: &'a str,
+    /// ID of the terminal block.
+    pub block_id: &'a str,
+    /// Change reported by the terminal.
+    pub event: TerminalEvent<'a>,
+}
+
+fn nested_event(payload: &Value) -> Result<RawEvent<'_>, EventDecodeError> {
+    let inner = value(payload, "event")?;
+    Ok(RawEvent {
+        kind: string(inner, "type")?,
+        payload: &inner["payload"],
+    })
+}
+
 impl Event {
+    /// Borrow a terminal report with its source IDs, or `None` for unrelated events.
+    /// Use [`crate::BlockEvent::terminal`] when already matching on a block event.
+    ///
+    /// # Errors
+    /// Returns an error if the session envelope or terminal fields are malformed.
+    pub fn terminal(&self) -> Result<Option<TerminalReport<'_>>, EventDecodeError> {
+        if self.kind != "session_event" {
+            return Ok(None);
+        }
+        let inner = nested_event(&self.payload)?;
+        if inner.kind != "block_event" {
+            return Ok(None);
+        }
+        let block = block::decode(inner.payload)?;
+        let Some(event) = block.terminal()? else {
+            return Ok(None);
+        };
+        Ok(Some(TerminalReport {
+            session_id: string(&self.payload, "session_id")?,
+            block_id: block.block_id,
+            event,
+        }))
+    }
+
     /// Borrow the outer event name and payload. Serializing this view gives the
     /// compact event object printed by `rex events --json`.
     #[must_use]
@@ -228,16 +272,10 @@ impl Event {
     pub fn view(&self) -> Result<EventView<'_>, EventDecodeError> {
         let p = &self.payload;
         Ok(match self.kind.as_str() {
-            "session_event" => {
-                let inner = value(p, "event")?;
-                EventView::Session {
-                    session_id: string(p, "session_id")?,
-                    event: session::decode(RawEvent {
-                        kind: string(inner, "type")?,
-                        payload: &inner["payload"],
-                    })?,
-                }
-            }
+            "session_event" => EventView::Session {
+                session_id: string(p, "session_id")?,
+                event: session::decode(nested_event(p)?)?,
+            },
             "session_created" => {
                 let session = value(p, "session")?;
                 EventView::SessionCreated {

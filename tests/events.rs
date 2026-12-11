@@ -206,3 +206,36 @@ fn json_output_keeps_the_control_envelope_and_unknown_payload() {
         json!({"type":"event","seq":1,"payload":{"type":"future","payload":ev.payload}})
     );
 }
+
+#[test]
+fn terminal_shortcut_keeps_source_ids_and_filters_unrelated_events() {
+    fn report(creator: &str, name: &str) -> Event {
+        event(
+            "session_event",
+            json!({"session_id":"s","event":{"type":"block_event","payload":{
+                "block_id":"b","creator_name":creator,"name":name
+            }}}),
+        )
+    }
+    let bell = report("com.superlogical.terminal", "bell");
+    let report_view = bell.terminal().unwrap().unwrap();
+    assert_eq!((report_view.session_id, report_view.block_id), ("s", "b"));
+    assert!(matches!(report_view.event, rextap::TerminalEvent::Bell));
+    assert!(
+        report("other.creator", "bell")
+            .terminal()
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        event("client_joined", Value::Null)
+            .terminal()
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        report("com.superlogical.terminal", "child_exited")
+            .terminal()
+            .is_err()
+    );
+}
