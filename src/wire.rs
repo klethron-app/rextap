@@ -1,7 +1,9 @@
-use std::num::NonZeroU64;
-use std::os::unix::net::UnixStream;
+use std::{fmt, marker::PhantomData, num::NonZeroU64, os::unix::net::UnixStream};
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use serde_json::{Value, json};
 use tungstenite::client::{ClientRequestBuilder, client_with_config};
 use tungstenite::http::Uri;
@@ -25,7 +27,9 @@ struct Welcome {
     protocol: String,
     #[serde(default)]
     api_revision: u32,
+    #[serde(deserialize_with = "object")]
     client: Client,
+    #[serde(deserialize_with = "object")]
     limits: Limits,
 }
 
@@ -63,7 +67,7 @@ struct Header {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(field_identifier, rename_all = "snake_case")]
 enum Kind {
     Event,
     Response,
@@ -77,11 +81,12 @@ struct WireEvent {
     #[serde(rename = "type")]
     _tag: EventTag,
     seq: NonZeroU64,
+    #[serde(deserialize_with = "object")]
     payload: EventBody,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(field_identifier, rename_all = "snake_case")]
 enum EventTag {
     Event,
 }
@@ -94,8 +99,35 @@ struct EventBody {
     payload: Value,
 }
 
+// A derived serde struct also accepts a positional array. Rex envelopes and
+// their nested records use named fields, so enter the visitor through a map.
+fn object<'de, T: Deserialize<'de>, D: Deserializer<'de>>(de: D) -> Result<T, D::Error> {
+    struct ObjectVisitor<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a Rex control object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    de.deserialize_map(ObjectVisitor(PhantomData))
+}
+
+fn parse_object<T: DeserializeOwned>(text: &str) -> serde_json::Result<T> {
+    let mut de = serde_json::Deserializer::from_str(text);
+    let parsed = object(&mut de)?;
+    de.end()?;
+    Ok(parsed)
+}
+
 pub(crate) fn decode_event(text: &str) -> Result<Event, Error> {
-    let WireEvent { seq, payload, .. } = serde_json::from_str(text)?;
+    let WireEvent { seq, payload, .. } = parse_object(text)?;
     Ok(Event {
         seq: seq.get(),
         kind: payload.kind,
@@ -117,7 +149,7 @@ pub(crate) fn read_event(text: Utf8Bytes) -> Result<Option<Event>, Error> {
 }
 
 pub(crate) fn read_incoming(text: Utf8Bytes) -> Result<Option<Incoming>, Error> {
-    let header: Header = serde_json::from_str(&text)?;
+    let header: Header = parse_object(&text)?;
     match header.kind {
         Kind::Event => Ok(Some(Incoming::Event(text))),
         Kind::Response => Ok(Some(Incoming::Response {
@@ -154,7 +186,7 @@ impl Connection {
             "client": {"kind": "other", "name": "rextap", "version": env!("CARGO_PKG_VERSION")}
         }))?;
         let text = connection.read()?.ok_or(Error::Closed)?;
-        let welcome: Welcome = serde_json::from_str(&text)?;
+        let welcome: Welcome = parse_object(&text)?;
         if welcome.kind != "welcome" {
             return Err(Error::Protocol("expected Rex welcome"));
         }
@@ -259,6 +291,8 @@ mod tests {
     #[test]
     fn direct_reads_report_malformed_events() {
         for text in [
+            r#"["event",1,["future_event",{}]]"#,
+            r#"{"type":{"event":null},"seq":1,"payload":{"type":"future_event"}}"#,
             r#"{"type":"event","seq":0,"payload":{"type":"future_event"}}"#,
             r#"{"type":"event","seq":1,"payload":{}}"#,
             r#"{"seq":1,"payload":{"type":"future_event"}}"#,
@@ -268,5 +302,22 @@ mod tests {
                 Err(Error::Json(_))
             ));
         }
+    }
+
+    #[test]
+    fn queued_and_direct_reads_require_object_envelopes() {
+        let header_array = Utf8Bytes::from_static(r#"["response","1",null]"#);
+        assert!(matches!(read_incoming(header_array), Err(Error::Json(_))));
+
+        let body_array =
+            Utf8Bytes::from_static(r#"{"type":"event","seq":1,"payload":["name",42]}"#);
+        assert!(matches!(
+            read_event(body_array.clone()),
+            Err(Error::Json(_))
+        ));
+        let Some(Incoming::Event(queued)) = read_incoming(body_array).unwrap() else {
+            panic!()
+        };
+        assert!(matches!(decode_event(&queued), Err(Error::Json(_))));
     }
 }
