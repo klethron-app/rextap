@@ -4,7 +4,11 @@
 mod wire;
 
 use std::collections::VecDeque;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
+
+use serde::Serialize;
+use tungstenite::Utf8Bytes;
 
 pub use serde_json::Value;
 use serde_json::json;
@@ -37,6 +41,10 @@ pub enum Error {
         /// Explanation supplied by the peer.
         reason: String,
     },
+    /// More than 8 MiB of events accumulated while waiting for Rex to acknowledge
+    /// requests. The connection is closed because some events could not be delivered.
+    #[error("Rex event backlog exceeded 8 MiB while waiting for a response")]
+    BacklogFull,
     /// The encoded request exceeds the limit advertised by Rex.
     #[error("Rex request is {size} bytes, exceeding the {limit}-byte limit")]
     RequestTooLarge {
@@ -100,7 +108,8 @@ pub struct Tap {
     connection: Option<Connection>,
     client_id: String,
     next_id: u64,
-    events: VecDeque<Event>,
+    events: VecDeque<Utf8Bytes>,
+    queued_bytes: usize,
 }
 
 impl Tap {
@@ -110,12 +119,23 @@ impl Tap {
     /// # Errors
     /// Returns an error if connecting, negotiating, or attaching fails.
     pub fn connect(socket: impl AsRef<Path>, session_id: &str) -> Result<Self, Error> {
-        let (connection, client_id) = Connection::open(socket.as_ref())?;
+        Self::from_stream(UnixStream::connect(socket)?, session_id)
+    }
+
+    /// Subscribe using an already-connected, blocking Unix stream.
+    /// A caller running the tap on a worker thread can retain a cloned stream
+    /// and call [`UnixStream::shutdown`] on it to interrupt a blocked read.
+    ///
+    /// # Errors
+    /// Returns an error if negotiating the connection or attaching fails.
+    pub fn from_stream(stream: UnixStream, session_id: &str) -> Result<Self, Error> {
+        let (connection, client_id) = Connection::open(stream)?;
         let mut tap = Self {
             connection: Some(connection),
             client_id,
             next_id: 0,
             events: VecDeque::new(),
+            queued_bytes: 0,
         };
         tap.request("session.attach", json!({ "session_id": session_id }))?;
         Ok(tap)
@@ -132,17 +152,33 @@ impl Tap {
     /// # Errors
     /// Reports an unexpected disconnect, malformed message, or transport failure.
     pub fn next_event(&mut self) -> Result<Option<Event>, Error> {
-        if let Some(event) = self.events.pop_front() {
-            return Ok(Some(event));
-        }
-        match self.receive()? {
-            Some(Incoming::Event(event)) => Ok(Some(event)),
-            None => Ok(None),
-            Some(Incoming::Response { .. }) => {
-                self.connection = None;
-                Err(Error::Protocol("unsolicited Rex response"))
+        let text = if let Some(text) = self.events.pop_front() {
+            self.queued_bytes -= text.len();
+            text
+        } else {
+            match self.receive()? {
+                Some(Incoming::Event(text)) => text,
+                None => return Ok(None),
+                Some(Incoming::Response { .. }) => {
+                    self.connection = None;
+                    return Err(Error::Protocol("unsolicited Rex response"));
+                }
             }
+        };
+        wire::decode_event(&text)
+            .map(Some)
+            .inspect_err(|_| self.connection = None)
+    }
+
+    /// Send a normal WebSocket close frame and release the socket.
+    ///
+    /// # Errors
+    /// Returns an error if writing the close frame fails.
+    pub fn close(self) -> Result<(), Error> {
+        if let Some(connection) = self.connection {
+            connection.close()?;
         }
+        Ok(())
     }
 
     /// Replace the action names advertised by this client. Other clients can
@@ -164,10 +200,12 @@ impl Tap {
     /// # Errors
     /// Returns an error if the call expired, Rex rejects the result, or communication fails.
     pub fn reply(&mut self, call_id: &str, result: &Value) -> Result<(), Error> {
-        self.request(
-            "client.reply",
-            json!({"call_id": call_id, "result": result}),
-        )
+        #[derive(Serialize)]
+        struct Reply<'a> {
+            call_id: &'a str,
+            result: &'a Value,
+        }
+        self.request("client.reply", Reply { call_id, result })
     }
 
     /// Decline an action with a Rex error code and a message for the caller.
@@ -193,12 +231,23 @@ impl Tap {
         result
     }
 
-    fn request(&mut self, method: &'static str, payload: Value) -> Result<(), Error> {
+    fn request(&mut self, method: &'static str, payload: impl Serialize) -> Result<(), Error> {
+        #[derive(Serialize)]
+        struct Request<'a, P> {
+            r#type: &'static str,
+            id: &'a str,
+            method: &'static str,
+            payload: P,
+        }
         let connection = self.connection.as_mut().ok_or(Error::Closed)?;
         self.next_id += 1;
         let id = self.next_id.to_string();
-        let mut request = json!({ "type": "request", "id": id, "method": method });
-        request["payload"] = payload;
+        let request = Request {
+            r#type: "request",
+            id: &id,
+            method,
+            payload,
+        };
         if let Err(error) = connection.send(&request) {
             if !matches!(error, Error::RequestTooLarge { .. }) {
                 self.connection = None;
@@ -207,7 +256,16 @@ impl Tap {
         }
         loop {
             match self.receive()?.ok_or(Error::Closed)? {
-                Incoming::Event(event) => self.events.push_back(event),
+                Incoming::Event(text) => {
+                    if self.queued_bytes + text.len() > 8 * 1024 * 1024 {
+                        self.connection = None;
+                        self.events.clear();
+                        self.queued_bytes = 0;
+                        return Err(Error::BacklogFull);
+                    }
+                    self.queued_bytes += text.len();
+                    self.events.push_back(text);
+                }
                 Incoming::Response {
                     id: response_id,
                     error,

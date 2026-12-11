@@ -16,6 +16,8 @@ use tungstenite::{
     http::header::SEC_WEBSOCKET_PROTOCOL,
 };
 
+const MESSAGE_LIMIT: usize = 1 << 20;
+
 struct Peer(WebSocket<UnixStream>);
 
 impl Peer {
@@ -71,7 +73,7 @@ fn with_peer(server: impl FnOnce(&mut Peer) + Send + 'static, client: impl FnOnc
         peer.send(&json!({
             "type":"welcome", "protocol":"rex.control.v1", "api_revision":hello["api_revision"],
             "client":{"id":"client:tap", "reconnect_token":"test-token", "resumed":false},
-            "limits":{"max_message_bytes":1_048_576}, "features":[]
+            "limits":{"max_message_bytes":MESSAGE_LIMIT}, "features":[]
         }));
         server(&mut peer);
     });
@@ -177,5 +179,77 @@ fn reports_rejected_replies_and_keeps_delivering_events() {
             );
             assert_eq!(tap.next_event().unwrap().unwrap().kind, "next_event");
         },
+    );
+}
+
+#[test]
+fn an_oversized_reply_can_be_retried_on_the_same_call() {
+    with_peer(
+        |peer| {
+            let attach = peer.request("session.attach");
+            peer.ack(&attach, 0);
+            peer.event(
+                1,
+                "client_perform_requested",
+                &json!({"action":"probe.echo","call_id":"c1"}),
+            );
+
+            let reply = peer.request("client.reply");
+            assert_eq!(reply["payload"], json!({"call_id":"c1","result":"short"}));
+            peer.ack(&reply, 1);
+        },
+        |path| {
+            let mut tap = Tap::connect(path, "session:test").unwrap();
+            let event = tap.next_event().unwrap().unwrap();
+            let call_id = event.action().unwrap().call_id;
+            let large_result = Value::String("x".repeat(MESSAGE_LIMIT));
+            assert!(
+                matches!(tap.reply(call_id, &large_result), Err(Error::RequestTooLarge {
+                size, limit: MESSAGE_LIMIT
+            }) if size > MESSAGE_LIMIT)
+            );
+            tap.reply(call_id, &json!("short")).unwrap();
+        },
+    );
+}
+
+#[test]
+fn attach_fails_when_events_exceed_the_backlog_budget() {
+    with_peer(
+        |peer| {
+            peer.request("session.attach");
+            let payload = json!({"data":"x".repeat(1_000_000)});
+            for seq in 1..=9 {
+                peer.event(seq, "block_event", &payload);
+            }
+            // The connection must end before a response to session.attach arrives.
+            assert!(matches!(
+                peer.0.read(),
+                Ok(Message::Close(_))
+                    | Err(tungstenite::Error::Protocol(
+                        tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+                    ))
+            ));
+        },
+        |path| {
+            assert!(matches!(
+                Tap::connect(path, "session:test"),
+                Err(Error::BacklogFull)
+            ));
+        },
+    );
+}
+
+#[test]
+fn closing_the_tap_sends_a_websocket_close() {
+    with_peer(
+        |peer| {
+            let attach = peer.request("session.attach");
+            peer.ack(&attach, 0);
+            assert!(matches!(peer.0.read().unwrap(), Message::Close(_)));
+            // A client that has already dropped the socket may no longer be listening.
+            let _ = peer.0.flush();
+        },
+        |path| Tap::connect(path, "session:test").unwrap().close().unwrap(),
     );
 }
