@@ -1,6 +1,6 @@
 //! Advertise an action and return its arguments to the invoking Rex client.
 
-use rextap::{Tap, Value};
+use rextap::{ActionErrorCode, Tap};
 use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -14,9 +14,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     while let Some(event) = tap.next_event()? {
         if let Some(action) = event.action() {
             if action.name == "example.echo" {
-                tap.reply(action.call_id, action.args.unwrap_or(&Value::Null))?;
+                tap.reply(action.call_id, &action.args)?;
             } else {
-                tap.reply_error(action.call_id, "not_supported", "Unknown action")?;
+                tap.reply_error(
+                    action.call_id,
+                    ActionErrorCode::NotSupported,
+                    "Unknown action",
+                )?;
             }
         }
     }

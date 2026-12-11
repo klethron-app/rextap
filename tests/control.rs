@@ -95,7 +95,10 @@ fn interleaved_events_and_action_replies_share_one_connection() {
             peer.ack(&attach, 1);
 
             let keymap = peer.request("client.keymap");
-            assert_eq!(keymap["payload"]["actions"][0]["name"], "probe.echo");
+            assert_eq!(
+                keymap["payload"],
+                json!({"server_actions":"none","actions":[{"name":"probe.echo"},{"name":"probe.open"}]})
+            );
             peer.event(
                 2,
                 "client_perform_requested",
@@ -121,7 +124,7 @@ fn interleaved_events_and_action_replies_share_one_connection() {
         |path| {
             let mut tap = Tap::connect(path, "session:test").unwrap();
             assert_eq!(tap.client_id(), "client:tap");
-            tap.set_actions(&["probe.echo"]).unwrap();
+            tap.set_actions(&["probe.echo", "probe.open"]).unwrap();
             let event = tap.next_event().unwrap().unwrap();
             assert_eq!(event.seq, 1);
             assert_eq!(event.kind, "session_event");
@@ -279,4 +282,62 @@ fn server_wide_subscriptions_deliver_events_received_during_attach() {
             },
         );
     }
+}
+
+#[test]
+fn a_result_that_cannot_encode_can_be_answered_on_the_same_connection() {
+    use rextap::ActionErrorCode;
+    use std::collections::BTreeMap;
+
+    #[derive(serde::Serialize)]
+    struct Output {
+        value: u8,
+    }
+
+    with_peer(
+        |peer| {
+            let attach = peer.request("session.attach");
+            peer.ack(&attach, 0);
+            for (seq, call_id, expected) in [
+                (1, "c1", json!({"call_id":"c1","result":{"value":42}})),
+                (
+                    2,
+                    "c2",
+                    json!({"call_id":"c2","error":{"code":"internal","message":"failed"}}),
+                ),
+            ] {
+                peer.event(
+                    seq,
+                    "client_perform_requested",
+                    &json!({"call_id":call_id,"action":"probe.echo"}),
+                );
+                let reply = peer.request("client.reply");
+                assert_eq!(reply["payload"], expected);
+                peer.ack(&reply, seq);
+            }
+            let clear = peer.request("client.keymap");
+            assert_eq!(
+                clear["payload"],
+                json!({"server_actions":"none","actions":[]})
+            );
+            peer.ack(&clear, 2);
+        },
+        |path| {
+            let mut tap = Tap::connect(path, "session:test").unwrap();
+            let event = tap.next_event().unwrap().unwrap();
+            let call_id = event.action().unwrap().call_id;
+            let invalid = BTreeMap::from([((1, 2), 3)]);
+            assert!(matches!(tap.reply(call_id, &invalid), Err(Error::Json(_))));
+            tap.reply(call_id, &Output { value: 42 }).unwrap();
+
+            let event = tap.next_event().unwrap().unwrap();
+            tap.reply_error(
+                event.action().unwrap().call_id,
+                ActionErrorCode::Internal,
+                "failed",
+            )
+            .unwrap();
+            tap.set_actions(&[]).unwrap();
+        },
+    );
 }

@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![cfg(unix)]
 
+mod reply;
 mod wire;
 
 use std::collections::VecDeque;
@@ -10,6 +11,7 @@ use std::path::Path;
 use serde::Serialize;
 use tungstenite::Utf8Bytes;
 
+pub use reply::ActionErrorCode;
 pub use serde_json::Value;
 use serde_json::json;
 use wire::{Connection, Incoming};
@@ -24,7 +26,7 @@ pub enum Error {
     /// The WebSocket transport failed.
     #[error(transparent)]
     WebSocket(#[from] tungstenite::Error),
-    /// Rex sent malformed JSON or a message missing required fields.
+    /// Encoding a request or decoding a Rex message failed.
     #[error("Rex control JSON: {0}")]
     Json(#[from] serde_json::Error),
     /// The peer sent an unexpected Rex control message.
@@ -218,45 +220,6 @@ impl Tap {
         Ok(())
     }
 
-    /// Replace the action names advertised by this client. Other clients can
-    /// discover them with `client.inspect` and invoke them with `client.perform`.
-    ///
-    /// # Errors
-    /// Returns an error if Rex rejects the declaration or communication fails.
-    pub fn set_actions(&mut self, names: &[&str]) -> Result<(), Error> {
-        let actions: Vec<_> = names.iter().map(|name| json!({"name": name})).collect();
-        self.request(
-            "client.keymap",
-            json!({"server_actions": "none", "actions": actions}),
-        )
-    }
-
-    /// Answer an action on this connection and wait for Rex to acknowledge it.
-    /// Use [`Value::Null`] for an action with no result.
-    ///
-    /// # Errors
-    /// Returns an error if the call expired, Rex rejects the result, or communication fails.
-    pub fn reply(&mut self, call_id: &str, result: &Value) -> Result<(), Error> {
-        #[derive(Serialize)]
-        struct Reply<'a> {
-            call_id: &'a str,
-            result: &'a Value,
-        }
-        self.request("client.reply", Reply { call_id, result })
-    }
-
-    /// Decline an action with a Rex error code and a message for the caller.
-    /// Rex accepts `refused`, `not_supported`, and `internal` for action failures.
-    ///
-    /// # Errors
-    /// Returns an error if the call expired, Rex rejects the reply, or communication fails.
-    pub fn reply_error(&mut self, call_id: &str, code: &str, message: &str) -> Result<(), Error> {
-        self.request(
-            "client.reply",
-            json!({"call_id": call_id, "error": {"code": code, "message": message}}),
-        )
-    }
-
     fn receive<T>(
         &mut self,
         decode: impl Fn(Utf8Bytes) -> Result<Option<T>, Error>,
@@ -289,7 +252,7 @@ impl Tap {
             payload,
         };
         if let Err(error) = connection.send(&request) {
-            if !matches!(error, Error::RequestTooLarge { .. }) {
+            if !matches!(error, Error::RequestTooLarge { .. } | Error::Json(_)) {
                 self.connection = None;
             }
             return Err(error);
