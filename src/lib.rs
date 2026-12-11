@@ -68,6 +68,33 @@ pub struct Event {
     pub payload: Value,
 }
 
+/// A borrowed view of a `client_perform_requested` event.
+#[derive(Clone, Copy, Debug)]
+pub struct ActionRequest<'a> {
+    /// Pass this ID to [`Tap::reply`] or [`Tap::reply_error`] on the receiving tap.
+    pub call_id: &'a str,
+    /// Name of the action to perform.
+    pub name: &'a str,
+    /// Arguments supplied by the caller. Rex may omit them for a no-argument action.
+    pub args: Option<&'a Value>,
+}
+
+impl Event {
+    /// Read this event as an action request. The full payload, including the
+    /// requester and optional session and block IDs, is available in [`Self::payload`].
+    #[must_use]
+    pub fn action(&self) -> Option<ActionRequest<'_>> {
+        if self.kind != "client_perform_requested" {
+            return None;
+        }
+        Some(ActionRequest {
+            call_id: self.payload.get("call_id")?.as_str()?,
+            name: self.payload.get("action")?.as_str()?,
+            args: self.payload.get("args"),
+        })
+    }
+}
+
 /// A single blocking control connection attached to one session.
 pub struct Tap {
     connection: Option<Connection>,
@@ -116,6 +143,43 @@ impl Tap {
                 Err(Error::Protocol("unsolicited Rex response"))
             }
         }
+    }
+
+    /// Replace the action names advertised by this client. Other clients can
+    /// discover them with `client.inspect` and invoke them with `client.perform`.
+    ///
+    /// # Errors
+    /// Returns an error if Rex rejects the declaration or communication fails.
+    pub fn set_actions(&mut self, names: &[&str]) -> Result<(), Error> {
+        let actions: Vec<_> = names.iter().map(|name| json!({"name": name})).collect();
+        self.request(
+            "client.keymap",
+            json!({"server_actions": "none", "actions": actions}),
+        )
+    }
+
+    /// Answer an action on this connection and wait for Rex to acknowledge it.
+    /// Use [`Value::Null`] for an action with no result.
+    ///
+    /// # Errors
+    /// Returns an error if the call expired, Rex rejects the result, or communication fails.
+    pub fn reply(&mut self, call_id: &str, result: &Value) -> Result<(), Error> {
+        self.request(
+            "client.reply",
+            json!({"call_id": call_id, "result": result}),
+        )
+    }
+
+    /// Decline an action with a Rex error code and a message for the caller.
+    /// Rex accepts `refused`, `not_supported`, and `internal` for action failures.
+    ///
+    /// # Errors
+    /// Returns an error if the call expired, Rex rejects the reply, or communication fails.
+    pub fn reply_error(&mut self, call_id: &str, code: &str, message: &str) -> Result<(), Error> {
+        self.request(
+            "client.reply",
+            json!({"call_id": call_id, "error": {"code": code, "message": message}}),
+        )
     }
 
     fn receive(&mut self) -> Result<Option<Incoming>, Error> {

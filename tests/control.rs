@@ -1,0 +1,181 @@
+//! Exercise the public client against a Rex control peer on a Unix socket.
+
+use std::{
+    os::unix::net::{UnixListener, UnixStream},
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::Duration,
+};
+
+use rextap::{Error, Tap};
+use serde_json::{Value, json};
+use tungstenite::{
+    Message, WebSocket,
+    handshake::server::{Request, Response},
+    http::header::SEC_WEBSOCKET_PROTOCOL,
+};
+
+struct Peer(WebSocket<UnixStream>);
+
+impl Peer {
+    fn read(&mut self) -> Value {
+        let frame = self.0.read().unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+
+    fn send(&mut self, message: &Value) {
+        self.0.send(Message::text(message.to_string())).unwrap();
+    }
+
+    fn request(&mut self, method: &str) -> Value {
+        let request = self.read();
+        assert_eq!(request["type"], "request");
+        assert_eq!(request["method"], method);
+        assert!(request["id"].is_string());
+        request
+    }
+
+    fn ack(&mut self, request: &Value, seq: u64) {
+        self.send(&json!({"type":"response", "id":request["id"], "seq":seq, "payload":{}}));
+    }
+
+    fn event(&mut self, seq: u64, kind: &str, payload: &Value) {
+        self.send(&json!({"type":"event", "seq":seq, "payload":{"type":kind, "payload":payload}}));
+    }
+}
+
+fn with_peer(server: impl FnOnce(&mut Peer) + Send + 'static, client: impl FnOnce(&Path)) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("rextap-{}-{id}.sock", std::process::id()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let socket_path = path.clone();
+    let worker = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        std::fs::remove_file(socket_path).unwrap();
+        let timeout = Some(Duration::from_secs(5));
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
+        let ws = tungstenite::accept_hdr(stream, |req: &Request, mut res: Response| {
+            assert_eq!(req.uri().path(), "/api/control");
+            assert_eq!(req.headers()[SEC_WEBSOCKET_PROTOCOL], "rex.control.v1");
+            res.headers_mut()
+                .insert(SEC_WEBSOCKET_PROTOCOL, "rex.control.v1".parse().unwrap());
+            Ok(res)
+        })
+        .unwrap();
+        let mut peer = Peer(ws);
+        let hello = peer.read();
+        assert_eq!(hello["type"], "hello");
+        peer.send(&json!({
+            "type":"welcome", "protocol":"rex.control.v1", "api_revision":hello["api_revision"],
+            "client":{"id":"client:tap", "reconnect_token":"test-token", "resumed":false},
+            "limits":{"max_message_bytes":1_048_576}, "features":[]
+        }));
+        server(&mut peer);
+    });
+    client(&path);
+    worker.join().unwrap();
+}
+
+#[test]
+fn interleaved_events_and_action_replies_share_one_connection() {
+    with_peer(
+        |peer| {
+            let attach = peer.request("session.attach");
+            assert_eq!(attach["payload"]["session_id"], "session:test");
+            peer.event(
+                1,
+                "session_event",
+                &json!({"session_id":"session:test", "event":{"type":"window_label_changed"}}),
+            );
+            peer.ack(&attach, 1);
+
+            let keymap = peer.request("client.keymap");
+            assert_eq!(keymap["payload"]["actions"][0]["name"], "probe.echo");
+            peer.event(
+                2,
+                "client_perform_requested",
+                &json!({"call_id":"c1", "action":"probe.echo", "args":{"value":42}}),
+            );
+            peer.ack(&keymap, 2);
+
+            let reply = peer.request("client.reply");
+            assert_eq!(reply["payload"], json!({"call_id":"c1","result":null}));
+            peer.0
+                .send(Message::Ping(b"alive".as_slice().into()))
+                .unwrap();
+            assert_eq!(
+                peer.0.read().unwrap(),
+                Message::Pong(b"alive".as_slice().into())
+            );
+            peer.event(3, "new_server_event", &json!({"future_field":true}));
+            peer.ack(&reply, 3);
+
+            peer.0.close(None).unwrap();
+            assert!(matches!(peer.0.read().unwrap(), Message::Close(_)));
+        },
+        |path| {
+            let mut tap = Tap::connect(path, "session:test").unwrap();
+            assert_eq!(tap.client_id(), "client:tap");
+            tap.set_actions(&["probe.echo"]).unwrap();
+            let event = tap.next_event().unwrap().unwrap();
+            assert_eq!(event.seq, 1);
+            assert_eq!(event.kind, "session_event");
+            assert_eq!(event.payload["event"]["type"], "window_label_changed");
+            assert!(event.action().is_none());
+
+            let event = tap.next_event().unwrap().unwrap();
+            let action = event.action().unwrap();
+            assert_eq!(event.seq, 2);
+            assert_eq!(action.name, "probe.echo");
+            assert_eq!(event.payload["args"]["value"], 42);
+            tap.reply(action.call_id, &Value::Null).unwrap();
+
+            let event = tap.next_event().unwrap().unwrap();
+            assert_eq!(event.seq, 3);
+            assert_eq!(event.kind, "new_server_event");
+            assert_eq!(event.payload, json!({"future_field":true}));
+            assert!(tap.next_event().unwrap().is_none());
+            assert!(tap.next_event().unwrap().is_none());
+        },
+    );
+}
+
+#[test]
+fn reports_rejected_replies_and_keeps_delivering_events() {
+    with_peer(
+        |peer| {
+            let attach = peer.request("session.attach");
+            peer.ack(&attach, 0);
+            peer.event(
+                1,
+                "client_perform_requested",
+                &json!({"action":"probe.echo","call_id":"expired"}),
+            );
+
+            let reply = peer.request("client.reply");
+            assert_eq!(
+                reply["payload"],
+                json!({"call_id":"expired","error":{"code":"refused","message":"disabled"}})
+            );
+            peer.event(2, "next_event", &json!({}));
+            peer.send(&json!({
+                "type":"response", "id":reply["id"], "seq":2,
+                "error":{"code":"not_found", "message":"action already expired", "status":404}
+            }));
+        },
+        |path| {
+            let mut tap = Tap::connect(path, "session:test").unwrap();
+            let event = tap.next_event().unwrap().unwrap();
+            let call_id = event.action().unwrap().call_id;
+            let error = tap.reply_error(call_id, "refused", "disabled").unwrap_err();
+            assert!(
+                matches!(error, Error::Server { method: "client.reply", code, message }
+                if code == "not_found" && message == "action already expired")
+            );
+            assert_eq!(tap.next_event().unwrap().unwrap().kind, "next_event");
+        },
+    );
+}
