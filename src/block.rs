@@ -272,6 +272,21 @@ impl<'a, T: Deserialize<'a>> Iterator for BlockItems<'a, T> {
         Some(read(item, self.field, "a valid array entry"))
     }
 
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        self.items = self.items.get(n..).unwrap_or_default();
+        self.next()
+    }
+
+    fn last(self) -> Option<Self::Item> {
+        self.items
+            .last()
+            .map(|item| read(item, self.field, "a valid array entry"))
+    }
+
+    fn count(self) -> usize {
+        self.items.len()
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.items.len(), Some(self.items.len()))
     }
@@ -760,6 +775,14 @@ mod tests {
             panic!()
         };
         assert_eq!(reason, ProgramChangeReason::Foreground);
+        assert_eq!(ids.count(), 3);
+        assert_eq!(ids.last().unwrap().unwrap(), "build/test");
+        let mut tail = ids;
+        assert_eq!(tail.nth(2).unwrap().unwrap(), "build/test");
+        assert!(tail.next().is_none());
+        let mut exhausted = ids;
+        assert!(exhausted.nth(usize::MAX).is_none());
+        assert_eq!(exhausted.len(), 0);
         assert_eq!(ids.len(), 3);
         assert_eq!(ids.next().unwrap().unwrap(), "");
         assert!(ids.next().unwrap().is_err());
