@@ -1,0 +1,18 @@
+[package]
+name = "rextap"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+description = "Unofficial blocking client for Rex session events and action replies over Unix sockets"
+
+[lints.rust]
+warnings = "deny"
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
