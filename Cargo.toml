@@ -3,7 +3,7 @@ name = "rextap"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
-description = "Typed Rust client for Rex server, session and block events and client actions over Unix sockets"
+description = "Typed Rust client for Rex server, session and block events and client actions over Unix sockets and Windows named pipes"
 repository = "https://github.com/klethron-app/rextap"
 
 [lints.rust]
@@ -23,3 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+[target.'cfg(windows)'.dependencies]
+miow = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

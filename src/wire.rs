@@ -1,4 +1,4 @@
-use std::{fmt, marker::PhantomData, num::NonZeroU64, os::unix::net::UnixStream};
+use std::{fmt, marker::PhantomData, num::NonZeroU64};
 
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -10,13 +10,13 @@ use tungstenite::http::Uri;
 use tungstenite::protocol::{WebSocketConfig, frame::coding::CloseCode};
 use tungstenite::{HandshakeError, Message, Utf8Bytes, WebSocket};
 
-use crate::{Error, Event};
+use crate::{Error, Event, LocalStream};
 
 const PROTOCOL: &str = "rex.control.v1";
 const REVISION: u32 = 41;
 
 pub(crate) struct Connection {
-    socket: WebSocket<UnixStream>,
+    socket: WebSocket<LocalStream>,
     max_request_bytes: usize,
 }
 
@@ -164,7 +164,7 @@ pub(crate) fn read_incoming(text: Utf8Bytes) -> Result<Option<Incoming>, Error> 
 }
 
 impl Connection {
-    pub(crate) fn open(stream: UnixStream) -> Result<(Self, String), Error> {
+    pub(crate) fn open(stream: LocalStream) -> Result<(Self, String), Error> {
         let request = ClientRequestBuilder::new(Uri::from_static("ws://localhost/api/control"))
             .with_sub_protocol(PROTOCOL);
         let config = WebSocketConfig::default()

@@ -4,7 +4,7 @@
 //! [`Event::terminal`] and [`Event::action`] select two common cases.
 //! See [`session`] for layout changes, [`block`] for creator reports, and
 //! [`client`] for the programs attached to the server.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 mod reply;
 #[macro_use]
@@ -15,6 +15,7 @@ pub mod client;
 mod event;
 mod fields;
 pub mod session;
+mod transport;
 mod wire;
 
 pub use block::{BlockEvent, BlockEventView, TerminalEvent};
@@ -25,9 +26,9 @@ pub use event::{
 };
 pub use fields::EventDecodeError;
 pub use session::SessionEvent;
+pub use transport::LocalStream;
 
 use std::collections::VecDeque;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use serde::Serialize;
@@ -42,8 +43,8 @@ use wire::{Connection, Incoming};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// Opening the Unix socket failed.
-    #[error("opening Rex socket: {0}")]
+    /// Opening the local socket or named pipe failed.
+    #[error("opening Rex endpoint: {0}")]
     Io(#[from] std::io::Error),
     /// The WebSocket transport failed.
     #[error(transparent)]
@@ -111,45 +112,45 @@ pub struct Tap {
 }
 
 impl Tap {
-    /// Join one session by its full ID, such as `session:<uuid>`, over a Unix socket.
+    /// Join one session by its full ID, such as `session:<uuid>`, on the local Rex server.
     /// Events received while attaching are delivered by [`Self::next_event`].
     ///
     /// # Errors
     /// Returns an error if connecting, negotiating, or attaching fails.
-    pub fn connect(socket: impl AsRef<Path>, session_id: &str) -> Result<Self, Error> {
-        Self::subscribe(socket, Subscription::Session(session_id))
+    pub fn connect(endpoint: impl AsRef<Path>, session_id: &str) -> Result<Self, Error> {
+        Self::subscribe(endpoint, Subscription::Session(session_id))
     }
 
-    /// Open a local Unix socket and start receiving the selected events.
-    /// Pass the filesystem path shown by `rex server status` without its `unix://` prefix.
-    /// Delivery starts at subscription time.
+    /// Start receiving events over a Unix socket or a Windows named pipe.
+    /// Pass a native path or the local `unix://` or `npipe://` endpoint from
+    /// `rex server status`. Delivery starts at subscription time.
     ///
     /// # Errors
     /// Returns an error if connecting, negotiating, or subscribing fails.
     pub fn subscribe(
-        socket: impl AsRef<Path>,
+        endpoint: impl AsRef<Path>,
         subscription: Subscription<'_>,
     ) -> Result<Self, Error> {
-        Self::subscribe_stream(UnixStream::connect(socket)?, subscription)
+        Self::subscribe_stream(transport::connect(endpoint.as_ref())?, subscription)
     }
 
-    /// Subscribe using an already-connected, blocking Unix stream.
-    /// A caller running the tap on a worker thread can retain a cloned stream
-    /// and call [`UnixStream::shutdown`] on it to interrupt a blocked read.
+    /// Join one session on an already-connected [`LocalStream`].
+    /// On Windows, supply a synchronous pipe handle opened for reading and writing.
     ///
     /// # Errors
     /// Returns an error if negotiating the connection or attaching fails.
-    pub fn from_stream(stream: UnixStream, session_id: &str) -> Result<Self, Error> {
+    pub fn from_stream(stream: LocalStream, session_id: &str) -> Result<Self, Error> {
         Self::subscribe_stream(stream, Subscription::Session(session_id))
     }
 
-    /// Subscribe on an already-connected, blocking Unix stream.
-    /// Keep a cloned stream if another thread needs to interrupt a blocked read.
+    /// Subscribe on an already-connected, blocking [`LocalStream`].
+    /// On Unix, another thread can interrupt a blocked read by calling
+    /// `shutdown(Shutdown::Both)` on a cloned socket.
     ///
     /// # Errors
     /// Returns an error if negotiating the connection or subscribing fails.
     pub fn subscribe_stream(
-        stream: UnixStream,
+        stream: LocalStream,
         subscription: Subscription<'_>,
     ) -> Result<Self, Error> {
         let (connection, client_id) = Connection::open(stream)?;
@@ -196,7 +197,7 @@ impl Tap {
         }
     }
 
-    /// Send a normal WebSocket close frame and release the socket.
+    /// Send a normal WebSocket close frame and release the connection.
     ///
     /// # Errors
     /// Returns an error if writing the close frame fails.
