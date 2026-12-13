@@ -8,7 +8,7 @@ description = "Typed Rust client for Rex server, session and block events and cl
 repository = "https://github.com/klethron-app/rextap"
 keywords = ["rex", "terminal", "events", "ipc"]
 categories = ["api-bindings"]
-exclude = ["/.github/", "/.gitignore"]
+exclude = ["/.github/", "/.gitignore", "/AGENTS.md"]
 
 [lints.rust]
 warnings = "deny"
