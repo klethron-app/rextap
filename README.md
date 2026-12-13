@@ -1,5 +1,8 @@
 # rextap
 
+[![crates.io](https://img.shields.io/crates/v/rextap.svg)](https://crates.io/crates/rextap)
+[![docs.rs](https://docs.rs/rextap/badge.svg)](https://docs.rs/rextap)
+
 An unofficial Rust client for watching a local Rex server and answering client actions. It uses a blocking Unix socket or Windows named pipe and requires Rust 1.100.1 or later.
 
 Add rextap to your project with `cargo add rextap`. The [API documentation](https://docs.rs/rextap) covers the client, event types, and subscriptions.
