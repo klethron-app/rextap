@@ -2,11 +2,13 @@
 
 An unofficial Rust client for watching a local Rex server and answering client actions. It uses a blocking Unix socket or Windows named pipe and requires Rust 1.100.1 or later.
 
+Add rextap to your project with `cargo add rextap`. The [API documentation](https://docs.rs/rextap) covers the client, event types, and subscriptions.
+
 A Rex **session** holds a workspace. Its **windows** arrange **blocks**, such as terminals running a shell. Each block has a **creator** that defines what it does and which events it emits. A **client** is a program connected to the server. Your program becomes a client when it opens a `Tap`.
 
 ## See the events
 
-With a local Rex server running, the dump example prints one JSON object per line, including each event’s sequence number, type, and payload.
+Start a local Rex server, then run the dump example from the [rextap repository](https://github.com/klethron-app/rextap). It prints one JSON object per line, including each event’s sequence number, type, and payload.
 
 ```sh
 cargo run --quiet --example dump
@@ -92,3 +94,7 @@ A clean close yields `Ok(None)`. Call `Tap::close` to disconnect explicitly. On 
 On Windows, `Tap::subscribe_stream` also accepts an already-open, synchronous read/write pipe handle as a `std::fs::File`.
 
 Run `cargo doc --open` to browse the Rust API. Rex also maintains an [event catalog](https://www.superlogical.com/rex/docs/reference/events) and a [control API reference](https://www.superlogical.com/rex/docs/reference/api).
+
+## License
+
+You may use rextap under either the [MIT License](https://github.com/klethron-app/rextap/blob/main/LICENSE-MIT) or the [Apache License 2.0](https://github.com/klethron-app/rextap/blob/main/LICENSE-APACHE).

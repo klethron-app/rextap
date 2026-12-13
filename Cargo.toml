@@ -3,8 +3,12 @@ name = "rextap"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
 description = "Typed Rust client for Rex server, session and block events and client actions over Unix sockets and Windows named pipes"
 repository = "https://github.com/klethron-app/rextap"
+keywords = ["rex", "terminal", "events", "ipc"]
+categories = ["api-bindings"]
+exclude = ["/.github/", "/.gitignore"]
 
 [lints.rust]
 warnings = "deny"
